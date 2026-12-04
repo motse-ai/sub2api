@@ -953,6 +953,73 @@ func TestOpenAICompatPreviousResponseUnavailableRecognitionIsStrict(t *testing.T
 	require.False(t, isOpenAICompatPreviousResponseNotFound(http.StatusBadRequest, "previous_response_id is not available for this project", nil))
 }
 
+func TestForwardAsAnthropic_ContinuationRetryKeepsUserRequestAcrossToolCalls(t *testing.T) {
+	t.Parallel()
+	const request = "Design the opening banner; wait for my confirmation before generating."
+	messages := []string{
+		`{"role":"user","content":"unrelated earlier task"}`,
+		`{"role":"assistant","content":"earlier answer"}`,
+		`{"role":"user","content":[{"type":"text","text":"` + request + `"}]}`,
+	}
+	for i := 1; i <= 7; i++ {
+		result := fmt.Sprintf(`{"type":"tool_result","tool_use_id":"call_%d","content":"reference found"}`, i)
+		if i == 6 {
+			result += `,{"type":"text","text":"Additional tool instructions"}`
+		}
+		messages = append(messages,
+			fmt.Sprintf(`{"role":"assistant","content":[{"type":"tool_use","id":"call_%d","name":"lookup","input":{}}]}`, i),
+			`{"role":"user","content":[`+result+`]}`,
+		)
+	}
+	body := []byte(`{"model":"gpt-5.5","max_tokens":128,"messages":[` + strings.Join(messages, ",") + `],"tools":[{"name":"lookup","input_schema":{"type":"object"}}]}`)
+	const cacheKey = "tool-heavy-session"
+	for _, retry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("continuation_retry=%t", retry), func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{}
+			svc := &OpenAIGatewayService{httpUpstream: upstream, cfg: &config.Config{}}
+			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"}}
+			ctx := context.Background()
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+			if retry {
+				svc.bindOpenAICompatSessionResponseID(ctx, c, account, cacheKey, "resp_expired")
+				upstream.responses = append(upstream.responses, &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"previous_response_not_found","message":"Previous response not found"}}`)),
+				})
+			}
+			upstream.responses = append(upstream.responses, openAICompatSSECompletedResponse("resp_ok", "gpt-5.5"))
+			_, err := svc.ForwardAsAnthropic(ctx, c, account, body, cacheKey, "gpt-5.5")
+			require.NoError(t, err)
+			if retry {
+				require.Len(t, upstream.bodies, 2)
+				require.Equal(t, "resp_expired", gjson.GetBytes(upstream.bodies[0], "previous_response_id").String())
+			} else {
+				require.Len(t, upstream.bodies, 1)
+			}
+			last := upstream.lastBody
+			require.False(t, gjson.GetBytes(last, "previous_response_id").Exists())
+			input := gjson.GetBytes(last, "input")
+			require.NotContains(t, input.Raw, "unrelated earlier task")
+			require.Contains(t, input.Raw, "Additional tool instructions")
+			if !retry {
+				require.NotContains(t, input.Raw, request)
+				return
+			}
+			require.Equal(t, request, input.Get("1.content.0.text").Str)
+			calls := input.Get("#(type==function_call)#.call_id").Array()
+			results := input.Get("#(type==function_call_output)#.call_id").Array()
+			require.Len(t, calls, 7)
+			require.Len(t, results, 7)
+			for i := range calls {
+				require.Equal(t, fmt.Sprintf("call_%d", i+1), calls[i].Str)
+				require.Equal(t, calls[i].Str, results[i].Str)
+			}
+		})
+	}
+}
+
 func TestForwardAsAnthropic_PreviousResponseUnavailableRetryFailureDoesNotLoop(t *testing.T) {
 	t.Parallel()
 	gin.SetMode(gin.TestMode)

@@ -147,7 +147,8 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	compatContinuationEnabled := openAICompatContinuationEnabled(account, upstreamModel) &&
 		!skipCompatContinuationForAnthropicIngress
 	previousResponseID := ""
-	if compatContinuationEnabled {
+	continuationRetry, _ := ctx.Value(anthropicContinuationRetryKey{}).(bool)
+	if compatContinuationEnabled && !continuationRetry {
 		previousResponseID = s.getOpenAICompatSessionResponseID(ctx, c, account, promptCacheKey)
 	}
 	compatContinuationDisabled := compatContinuationEnabled &&
@@ -157,7 +158,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// sliding 12-message window makes the cached prefix stall at system/tools.
 	// Keep full replay there so upstream prompt caching can grow turn by turn.
 	if compatReplayGuardEnabled && !account.UsesOpenAICodexProtocol() && previousResponseID == "" && !compatContinuationDisabled {
-		compatReplayTrimmed = applyAnthropicCompatFullReplayGuard(&anthropicReq)
+		compatReplayTrimmed = applyAnthropicCompatFullReplayGuard(&anthropicReq, continuationRetry)
 	}
 
 	// 3. Convert Anthropic → Responses after compatibility-only replay guard.
@@ -520,7 +521,8 @@ sendOpenAIMessagesUpstream:
 				zap.String("previous_response_id", truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen)),
 				zap.String("upstream_model", upstreamModel),
 			)
-			return s.ForwardAsAnthropic(ctx, c, account, body, promptCacheKey, defaultMappedModel)
+			retryCtx := context.WithValue(ctx, anthropicContinuationRetryKey{}, true)
+			return s.ForwardAsAnthropic(retryCtx, c, account, body, promptCacheKey, defaultMappedModel)
 		}
 		// Grok account-switched history often fails decrypt; strip encrypted
 		// reasoning once at the client-body level so failover accounts can accept

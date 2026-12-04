@@ -20,7 +20,7 @@ func TestApplyAnthropicCompatFullReplayGuard_TrimsOldMessages(t *testing.T) {
 		})
 	}
 
-	trimmed := applyAnthropicCompatFullReplayGuard(req)
+	trimmed := applyAnthropicCompatFullReplayGuard(req, false)
 
 	require.True(t, trimmed)
 	require.Len(t, req.Messages, openAICompatAnthropicReplayMaxTailMessages)
@@ -48,11 +48,45 @@ func TestApplyAnthropicCompatFullReplayGuard_KeepsToolBoundaryIntact(t *testing.
 		})
 	}
 
-	trimmed := applyAnthropicCompatFullReplayGuard(req)
+	trimmed := applyAnthropicCompatFullReplayGuard(req, false)
 
 	require.True(t, trimmed)
 	require.Len(t, req.Messages, openAICompatAnthropicReplayMaxTailMessages+2)
 	require.Equal(t, "assistant", req.Messages[0].Role)
 	require.Contains(t, string(req.Messages[0].Content), `"toolu_keep"`)
 	require.Contains(t, string(req.Messages[2].Content), `"tool_result"`)
+}
+
+func TestApplyAnthropicCompatFullReplayGuard_RetryUserInputs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"plain text", `"use the same layout"`},
+		{"photo only", `[{"type":"image","source":{"type":"url","url":"https://example.com/product.png"}}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := apicompat.AnthropicMessage{Role: "user", Content: json.RawMessage(tc.body)}
+			messages := []apicompat.AnthropicMessage{
+				{Role: "user", Content: json.RawMessage(`"old task"`)},
+				{Role: "assistant", Content: json.RawMessage(`"old reply"`)},
+				task,
+			}
+			for i := 0; i < 7; i++ {
+				messages = append(messages,
+					apicompat.AnthropicMessage{Role: "assistant", Content: json.RawMessage(fmt.Sprintf(`[{"type":"tool_use","id":"t%d","name":"lookup","input":{}}]`, i))},
+					apicompat.AnthropicMessage{Role: "user", Content: json.RawMessage(fmt.Sprintf(`[{"type":"tool_result","tool_use_id":"t%d","content":"done"}]`, i))},
+				)
+			}
+			req := &apicompat.AnthropicRequest{Messages: messages}
+			require.True(t, applyAnthropicCompatFullReplayGuard(req, true))
+			require.Equal(t, messages[2:], req.Messages)
+
+			// Once the user starts another turn inside the window, no earlier task is needed.
+			req.Messages = append(messages, task)
+			require.True(t, applyAnthropicCompatFullReplayGuard(req, true))
+			require.Equal(t, messages[5:], req.Messages[:len(req.Messages)-1])
+		})
+	}
 }
