@@ -2,18 +2,25 @@ package service
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/tidwall/gjson"
 )
 
 const openAICompatAnthropicReplayMaxTailMessages = 12
 
-func applyAnthropicCompatFullReplayGuard(req *apicompat.AnthropicRequest) bool {
+type anthropicContinuationRetryKey struct{}
+
+func applyAnthropicCompatFullReplayGuard(req *apicompat.AnthropicRequest, continuationRetry bool) bool {
 	if req == nil || len(req.Messages) <= openAICompatAnthropicReplayMaxTailMessages {
 		return false
 	}
 
 	start := len(req.Messages) - openAICompatAnthropicReplayMaxTailMessages
+	if continuationRetry {
+		start = anthropicRetryUserTurnStart(req.Messages, start)
+	}
 	start = expandAnthropicCompatTrimBoundary(req.Messages, start)
 	if start <= 0 {
 		return false
@@ -21,6 +28,39 @@ func applyAnthropicCompatFullReplayGuard(req *apicompat.AnthropicRequest) bool {
 
 	req.Messages = append([]apicompat.AnthropicMessage(nil), req.Messages[start:]...)
 	return true
+}
+
+func anthropicRetryUserTurnStart(messages []apicompat.AnthropicMessage, start int) int {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role != "user" {
+			continue
+		}
+		content := gjson.ParseBytes(messages[i].Content)
+		if content.Type == gjson.String && strings.TrimSpace(content.Str) != "" {
+			return min(start, i)
+		}
+		var hasInput, hasToolResult bool
+		content.ForEach(func(_, block gjson.Result) bool {
+			switch block.Get("type").Str {
+			case "tool_result":
+				hasToolResult = true
+			case "text":
+				hasInput = hasInput || strings.TrimSpace(block.Get("text").Str) != ""
+			case "image", "document":
+				hasInput = true
+			}
+			return true
+		})
+		if hasInput {
+			start = min(start, i)
+			// Skill instructions and genuine follow-ups can both accompany a tool result.
+			// Keep mixed messages, but continue back to the last standalone user input.
+			if !hasToolResult {
+				break
+			}
+		}
+	}
+	return start
 }
 
 func expandAnthropicCompatTrimBoundary(messages []apicompat.AnthropicMessage, start int) int {
