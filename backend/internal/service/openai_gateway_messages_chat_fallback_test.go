@@ -704,3 +704,40 @@ func TestForwardAsAnthropic_DeepSeekCachesReasoningAgainstToolUseID(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, "need the weather tool", cache.snapshotSets()["anthropic-tool:toolu_weather"])
 }
+
+func TestMessagesPassbackOnResponsesAccounts(t *testing.T) {
+	for _, tc := range []struct{ platform, model string }{
+		{PlatformDeepseek, "deepseek-chat"},
+		{PlatformKimi, "kimi-k3"},
+		{PlatformMiniMax, "MiniMax-M2"},
+		{PlatformOpenAI, "deepseek-v4-flash"},
+	} {
+		t.Run(tc.platform, func(t *testing.T) {
+			account := adaptiveProtocolTestAccount(tc.platform, nil)
+			account.Credentials["api_protocol"] = APIProtocolResponses
+			account.Credentials["base_url"] = "http://responses.example"
+			account.Extra = map[string]any{openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceResponses)}
+			send := func(payload string) []byte {
+				t.Helper()
+				body := []byte(`{"model":"` + tc.model + `","max_tokens":256,"stream":false,` + payload + `}`)
+				stop := errors.New("stop after capture")
+				upstream := &httpUpstreamRecorder{err: stop}
+				svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+				_, err := svc.ForwardAsAnthropic(context.Background(), adaptiveProtocolTestContext("/v1/messages", body), account, body, "", "")
+				require.Error(t, err)
+				require.NotNil(t, upstream.lastReq)
+				require.True(t, strings.HasSuffix(upstream.lastReq.URL.Path, "/chat/completions"), upstream.lastReq.URL.String())
+				return upstream.lastBody
+			}
+			first := send(`"messages":[{"role":"user","content":"look up dimensions"}],"tools":[{"name":"lookup","input_schema":{"type":"object","properties":{}}}]`)
+			require.Equal(t, "lookup", gjson.GetBytes(first, "tools.0.function.name").String())
+			next := send(`"messages":[{"role":"user","content":"look up dimensions"},
+				{"role":"assistant","content":[{"type":"thinking","thinking":"lookup needed"},{"type":"tool_use","id":"call_1","name":"lookup","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"1200x628"}]}]`)
+			require.Equal(t, "lookup needed", gjson.GetBytes(next, "messages.1.reasoning_content").String())
+			require.Equal(t, "call_1", gjson.GetBytes(next, "messages.1.tool_calls.0.id").String())
+			require.Equal(t, "call_1", gjson.GetBytes(next, "messages.2.tool_call_id").String())
+			require.Equal(t, "1200x628", gjson.GetBytes(next, "messages.2.content").String())
+		})
+	}
+}

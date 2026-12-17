@@ -516,12 +516,6 @@ func stripAnthropicThinkingSignatures(body []byte) ([]byte, bool) {
 	return out, true
 }
 
-// grokContextWindowTrimTargetBytes is how much visible text one retry sheds
-// per overflow token. Production history measured about 4.4 bytes per token,
-// so 4 left a 42-token remainder. Two bytes per token clears that remainder
-// while still dropping only the oldest history.
-const grokContextWindowTrimTargetBytes = 2
-
 var grokInputTooLargeOverflowPattern = regexp.MustCompile(`\((\d+)\s+tokens\s*>\s*(\d+)\s+tokens\)`)
 
 func grokInputTooLargeOverflow(body []byte) (overflow, limit int, ok bool) {
@@ -540,10 +534,9 @@ func grokInputTooLargeOverflow(body []byte) (overflow, limit int, ok bool) {
 	return used - limit, limit, true
 }
 
-// trimGrokContextWindowRetryBody sheds just enough of the oldest visible
-// history to cover the overflow xAI reported. Encrypted replay blobs are
-// removed first because they carry no visible meaning; otherwise the oldest
-// input items are shortened or dropped, and the latest item is always kept.
+// trimGrokContextWindowRetryBody removes encrypted replay state and drops
+// whole older input items based on the reported overflow. The latest input
+// item is always kept.
 func trimGrokContextWindowRetryBody(body, upstreamBody []byte) ([]byte, bool, error) {
 	var requestBody map[string]any
 	decoder := json.NewDecoder(bytes.NewReader(body))
@@ -668,43 +661,6 @@ func grokInputCallGroup(items []any, index int) bool {
 	default:
 		return false
 	}
-}
-
-func grokInputVisibleBytes(item any) int {
-	encoded, err := json.Marshal(item)
-	if err != nil {
-		return 0
-	}
-	return len(encoded)
-}
-
-func shortenGrokInputItem(item any, bytesToDrop int) bool {
-	inputItem, ok := item.(map[string]any)
-	if !ok || bytesToDrop <= 0 {
-		return false
-	}
-	switch content := inputItem["content"].(type) {
-	case string:
-		if len(content) <= bytesToDrop {
-			return false
-		}
-		inputItem["content"] = content[bytesToDrop:]
-		return true
-	case []any:
-		for _, rawPart := range content {
-			part, ok := rawPart.(map[string]any)
-			if !ok {
-				continue
-			}
-			text, ok := part["text"].(string)
-			if !ok || len(text) <= bytesToDrop {
-				continue
-			}
-			part["text"] = text[bytesToDrop:]
-			return true
-		}
-	}
-	return false
 }
 
 // trimGrokEncryptedReplayState removes encrypted replay blobs while keeping

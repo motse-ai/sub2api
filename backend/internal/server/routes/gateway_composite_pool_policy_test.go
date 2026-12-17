@@ -58,6 +58,14 @@ func (m *countingConcurrencyCache) ReleaseAccountSlot(_ context.Context, _ int64
 	return nil
 }
 
+func (m *countingConcurrencyCache) GetAccountsLoadBatch(_ context.Context, accounts []service.AccountWithConcurrency) (map[int64]*service.AccountLoadInfo, error) {
+	loads := make(map[int64]*service.AccountLoadInfo, len(accounts))
+	for _, account := range accounts {
+		loads[account.ID] = &service.AccountLoadInfo{AccountID: account.ID}
+	}
+	return loads, nil
+}
+
 func (m *countingConcurrencyCache) GetAccountConcurrency(context.Context, int64) (int, error) {
 	return 0, nil
 }
@@ -361,6 +369,14 @@ func newPoolPolicyAccountWithMapping(id int64, platform string, priority int, ma
 	}
 }
 
+// Exercise the response ownership guard with an eligible store account.
+// captureUpstream intercepts the request without contacting the provider.
+func newPoolStoreAccount() service.Account {
+	a := newPoolPolicyAccountWithMapping(4211, service.PlatformOpenAI, 1, map[string]any{"gpt-5.1": "gpt-5.1"})
+	a.Credentials["base_url"] = "https://api.openai.com/v1"
+	return a
+}
+
 func postPoolPolicyRequest(t *testing.T, router *gin.Engine, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
@@ -379,26 +395,28 @@ func TestCompositePoolPreviousResponseIDRejectsWithoutPin(t *testing.T) {
 	group := newPoolPolicyGroup(nil)
 	router, openAIGateway := newCompositePoolPolicyTestRouter(t, poolPolicyRouterInput{
 		group:    group,
-		accounts: []service.Account{newPoolPolicyAccount(4211, service.PlatformOpenAI, 1), newPoolPolicyAccount(4212, service.PlatformDeepseek, 2)},
+		accounts: []service.Account{newPoolStoreAccount(), newPoolPolicyAccountWithMapping(4212, service.PlatformDeepseek, 2, map[string]any{"gpt-5.1": "deepseek-chat"})},
 		cache:    cache,
 		upstream: upstream,
 	})
 
 	// 请求 A（无 prevID，带 prompt_cache_key）：建立 sticky 绑定。
 	wA := postPoolPolicyRequest(t, router, "/v1/chat/completions",
-		`{"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}],"prompt_cache_key":"sess-pool-guard","stream":false}`)
+		`{"model":"gpt-5.1","messages":[{"role":"user","content":"hi"}],"prompt_cache_key":"sess-pool-guard","stream":false}`)
 	require.Equal(t, http.StatusOK, wA.Code, wA.Body.String())
 	acquireAfterA := cache.acquireAccountCalls.Load()
+	callsAfterA := len(upstream.capturedSnapshot())
 
 	// 预绑定 response 归属（模拟该 prevID 属于本用户的历史响应）。
 	require.NoError(t, openAIGateway.BindOpenAIHTTPResponseOwner(context.Background(), poolPolicyGroupID, "resp_owned", poolPolicyUserID, 4202))
 
 	// 请求 B（同会话 + prevID）：未命中 pin → 拒绝且不外呼。
 	wB := postPoolPolicyRequest(t, router, "/v1/responses",
-		`{"model":"deepseek-flash","input":"hi","prompt_cache_key":"sess-pool-guard","previous_response_id":"resp_owned","stream":false}`)
+		`{"model":"gpt-5.1","input":"hi","prompt_cache_key":"sess-pool-guard","previous_response_id":"resp_owned","stream":false}`)
 
 	require.Equal(t, http.StatusBadRequest, wB.Code, wB.Body.String())
 	require.Contains(t, wB.Body.String(), "previous_response_id")
+	require.Len(t, upstream.capturedSnapshot(), callsAfterA)
 	require.Equal(t, acquireAfterA, cache.acquireAccountCalls.Load()-1,
 		"request B must pre-acquire the account slot once via the sticky layer")
 	require.Equal(t, acquireAfterA+1, cache.releaseAccountCalls.Load(),
@@ -446,16 +464,18 @@ func TestNonCompositePoolPreviousResponseIDStillForwards(t *testing.T) {
 	group := &service.Group{ID: poolPolicyGroupID, Platform: service.PlatformOpenAI, Status: service.StatusActive}
 	router, openAIGateway := newCompositePoolPolicyTestRouter(t, poolPolicyRouterInput{
 		group:    group,
-		accounts: []service.Account{newPoolPolicyAccount(4211, service.PlatformOpenAI, 1)},
+		accounts: []service.Account{newPoolStoreAccount()},
 		upstream: upstream,
 	})
 	require.NoError(t, openAIGateway.BindOpenAIHTTPResponseOwner(context.Background(), poolPolicyGroupID, "resp_owned", poolPolicyUserID, 4202))
 
 	w := postPoolPolicyRequest(t, router, "/v1/responses",
-		`{"model":"deepseek-flash","input":"hi","previous_response_id":"resp_owned","stream":false}`)
+		`{"model":"gpt-5.1","input":"hi","previous_response_id":"resp_owned","stream":false}`)
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	require.NotEmpty(t, upstream.capturedSnapshot(), "non-pool requests keep the existing prevID forwarding behavior")
+	captured := upstream.capturedSnapshot()
+	require.Len(t, captured, 1)
+	require.Equal(t, "resp_owned", gjson.GetBytes(captured[0].body, "previous_response_id").String())
 }
 
 // 池策略 cap 按 attempt 应用：deepseek 账号首跳失败后 failover 到 openai，
@@ -499,12 +519,45 @@ func TestCompositePoolReasoningPolicyCapAppliedPerAttempt(t *testing.T) {
 		"openai attempt must carry the group-capped effort applied per attempt")
 }
 
+// Exercise the same HTTP route with hard affinity on both schedulers.
+func TestCompositePoolHTTPStoreOwnerKeepsToolDelta(t *testing.T) {
+	upstream := &captureUpstream{}
+	router, _ := newCompositePoolPolicyTestRouter(t, poolPolicyRouterInput{
+		group:    newPoolPolicyGroup(nil),
+		accounts: []service.Account{newPoolStoreAccount(), newPoolPolicyAccountWithMapping(4212, service.PlatformDeepseek, 2, map[string]any{"gpt-5.1": "deepseek-chat"})},
+		upstream: upstream,
+	})
+	first := postPoolPolicyRequest(t, router, "/v1/responses", `{"model":"gpt-5.1","input":"hi","stream":false}`)
+	require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+	id := gjson.GetBytes(first.Body.Bytes(), "id").String()
+	require.NotEmpty(t, id)
+	next := postPoolPolicyRequest(t, router, "/v1/responses",
+		`{"model":"gpt-5.1","input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}],"previous_response_id":"`+id+`","stream":false}`)
+	require.Equal(t, http.StatusOK, next.Code, next.Body.String())
+	calls := upstream.capturedSnapshot()
+	require.Len(t, calls, 2)
+	require.Equal(t, "api.openai.com", calls[1].host)
+	require.Equal(t, id, gjson.GetBytes(calls[1].body, "previous_response_id").String())
+	require.Equal(t, "call_1", gjson.GetBytes(calls[1].body, "input.0.call_id").String())
+}
+
+func TestCompositePoolHTTPContinuationAdvanced(t *testing.T) {
+	service.EnableOpenAIAdvancedSchedulerStickyWeightedForTest(t)
+	t.Run("pinned", testCompositePoolCNPreviousResponseIDPinBeatsPriorityAndSeed)
+	t.Run("owner rate limited", testCompositePoolPreviousResponseIDRejectsCrossCNSelection)
+}
+
 // CN 账号真正的 previous_response pin（正向，依赖 2A 的 pool HTTP 资格门修复）：
 // 第一条用仅 CN 父账号 claim 的模型建立 resp→CN 绑定；第二条换新 session 种子
 // 并让另一候选优先级更高（排除了 same-session sticky 的解释），只有
 // previous_response_id 命中原 CN 账号才能选中它并转发。2A 修复前该用例 RED。
 func TestCompositePoolCNPreviousResponseIDPinBeatsPriorityAndSeed(t *testing.T) {
+	testCompositePoolCNPreviousResponseIDPinBeatsPriorityAndSeed(t)
+}
+
+func testCompositePoolCNPreviousResponseIDPinBeatsPriorityAndSeed(t *testing.T) {
 	upstream := &captureUpstream{}
+	cache := &countingConcurrencyCache{}
 	group := newPoolPolicyGroup(nil)
 	// kimi 优先级更高（p1）：无 pin 时 load-balance 会选 kimi；
 	// deepseek（p2，native Responses）是 resp id 的归属账号。
@@ -520,6 +573,7 @@ func TestCompositePoolCNPreviousResponseIDPinBeatsPriorityAndSeed(t *testing.T) 
 		group:    group,
 		accounts: []service.Account{cnParent, other},
 		upstream: upstream,
+		cache:    cache,
 	})
 
 	// 第一条：仅 deepseek claim 的模型 → 绑定 resp id → deepseek。
@@ -544,6 +598,31 @@ func TestCompositePoolCNPreviousResponseIDPinBeatsPriorityAndSeed(t *testing.T) 
 	require.Equal(t, int64(4211), captured[1].accountID,
 		"previous_response_id pin must select the owning CN account over the higher-priority candidate")
 	require.Equal(t, "deepseek-pool-fake.test", captured[1].host)
+	require.False(t, gjson.GetBytes(captured[1].body, "previous_response_id").Exists(),
+		"routing affinity must not send a store ID to stateless DeepSeek")
+
+	// A bare tool result cannot be recovered by a stateless endpoint.
+	before := cache.releaseAccountCalls.Load()
+	orphan := postPoolPolicyRequest(t, router, "/v1/responses",
+		`{"model":"pool-model","input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}],"previous_response_id":"`+responseID+`","stream":false}`)
+	require.Equal(t, http.StatusBadRequest, orphan.Code, orphan.Body.String())
+	require.Contains(t, orphan.Body.String(), "function_call_output")
+	require.Len(t, upstream.capturedSnapshot(), 2)
+	require.Equal(t, before+1, cache.releaseAccountCalls.Load(), "release the pinned slot exactly once")
+
+	partial := postPoolPolicyRequest(t, router, "/v1/responses",
+		`{"model":"pool-model","input":[{"type":"function_call","name":"lookup","call_id":"call_1","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"ok"},{"type":"function_call_output","call_id":"call_2","output":"missing"}],"previous_response_id":"`+responseID+`","stream":false}`)
+	require.Equal(t, http.StatusBadRequest, partial.Code, partial.Body.String())
+	require.Contains(t, partial.Body.String(), "function_call_output")
+	require.Len(t, upstream.capturedSnapshot(), 2)
+
+	complete := postPoolPolicyRequest(t, router, "/v1/responses",
+		`{"model":"pool-model","input":[{"type":"function_call","name":"lookup","arguments":"{}","call_id":"call_1"},{"type":"function_call_output","call_id":"call_1","output":"ok"}],"previous_response_id":"`+responseID+`","stream":false}`)
+	require.Equal(t, http.StatusOK, complete.Code, complete.Body.String())
+	captured = upstream.capturedSnapshot()
+	require.Len(t, captured, 3)
+	require.Equal(t, cnParent.ID, captured[2].accountID)
+	require.Equal(t, "call_1", gjson.GetBytes(captured[2].body, "input.1.call_id").String())
 }
 
 // CN→CN 未 hit 跨账号转移必须拒绝：resp id 归属 deepseek，deepseek 首跳 429
@@ -551,6 +630,10 @@ func TestCompositePoolCNPreviousResponseIDPinBeatsPriorityAndSeed(t *testing.T) 
 // 的 429 是可重试错误，必须原样返回而不是永久性的 400，且续链绑定保留：上游恢复后
 // 同一 previous_response_id 仍回到 deepseek 继续。
 func TestCompositePoolPreviousResponseIDRejectsCrossCNSelection(t *testing.T) {
+	testCompositePoolPreviousResponseIDRejectsCrossCNSelection(t)
+}
+
+func testCompositePoolPreviousResponseIDRejectsCrossCNSelection(t *testing.T) {
 	upstream := &captureUpstream{}
 	group := newPoolPolicyGroup(nil)
 	cnParent := newPoolPolicyAccountWithMapping(4211, service.PlatformDeepseek, 1, map[string]any{
@@ -584,7 +667,10 @@ func TestCompositePoolPreviousResponseIDRejectsCrossCNSelection(t *testing.T) {
 		`{"model":"pool-model","input":"continue","prompt_cache_key":"sess-cross-b","previous_response_id":"`+responseID+`","stream":false}`)
 
 	require.Equal(t, http.StatusTooManyRequests, wB.Code, wB.Body.String())
-	for _, record := range upstream.capturedSnapshot()[capturedBefore:] {
+	attempts := upstream.capturedSnapshot()[capturedBefore:]
+	require.NotEmpty(t, attempts)
+	for _, record := range attempts {
+		require.Equal(t, cnParent.ID, record.accountID)
 		require.NotEqual(t, "kimi-pool-fake.test", record.host,
 			"the non-owning CN account must never receive the old prevID")
 	}

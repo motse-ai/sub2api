@@ -850,7 +850,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// 一律拒绝），不静默剥离 prevID、不把会话状态跨账号携带。pin 账号首跳
 		// 失败被排除后再选到其他账号时同样由此拦下。早退须先释放 selector 已
 		// 持有的槽位（Acquired=true 时 ReleaseFunc 非空，恰一次）。
-		if previousResponseID != "" && compositePoolResponseStateGuardApplies(c, apiKey) && !scheduleDecision.StickyPreviousHit {
+		poolContinuation := previousResponseID != "" && compositePoolResponseStateGuardApplies(c, apiKey)
+		if poolContinuation && !scheduleDecision.StickyPreviousHit {
 			releaseCompositePoolSelection(selection)
 			// 归属账号本次已失败被排除（如 429）：返回其可重试错误，不能变成永久性的 400。
 			if lastFailoverErr != nil {
@@ -867,6 +868,17 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error",
 				"previous_response_id belongs to a response owned by a different account; continue on the account that owns this response state or start a new response", streamStarted)
 			return
+		}
+		// A routing pin cannot restore missing calls after we strip the store ID.
+		// Grok has its own native continuation path for tool results.
+		if poolContinuation && !account.IsGrok() && !service.SupportsOpenAIResponseStore(account, forwardModel, requireCompact) {
+			coverage := service.AnalyzeToolCallOutputContextCoverageBytes(body)
+			if coverage.HasFunctionCallOutput && !coverage.ContextCoversAllCallIDs {
+				releaseCompositePoolSelection(selection)
+				h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error",
+					"function_call_output requires matching tool calls in input on this upstream", streamStarted)
+				return
+			}
 		}
 		// 仅实际 openai 平台账号要求 API-key 才支持 HTTP continuation；
 		// pool 请求的 requestPlatform 归一化恒为 openai，不得作为判据
@@ -2136,7 +2148,7 @@ func truncateLogToken(value string) string {
 		if r < 0x20 || r == 0x7f {
 			r = ' '
 		}
-		b.WriteRune(r)
+		_, _ = b.WriteRune(r)
 		n++
 	}
 	return b.String()

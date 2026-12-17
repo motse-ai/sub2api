@@ -72,7 +72,7 @@ func TestOpenAIResponsesWebSocket_CurrentTurnReplayAfterContinuationIsNotRejecte
 		{
 			ID: 9921, Name: "f1-apikey", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
 			Status: service.StatusActive, Schedulable: true, Concurrency: 2, Priority: 0,
-			Credentials: map[string]any{"api_key": "sk-a", "base_url": "http://127.0.0.1:1"},
+			Credentials: map[string]any{"api_key": "sk-a", "base_url": "https://api.openai.com/v1"},
 			Extra: map[string]any{
 				"openai_apikey_responses_websockets_v2_enabled": true,
 				"openai_apikey_responses_websockets_v2_mode":    service.OpenAIWSIngressModeHTTPBridge,

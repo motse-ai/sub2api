@@ -811,8 +811,8 @@ type UpstreamFailoverError struct {
 	ClientMessage            string
 	// AccountSwitchBudget caps how many times this error may move to another
 	// account. Zero keeps the handler's configured max.
-	AccountSwitchBudget      int
-	StreamFailedFrame        *OpenAIStreamFailedFrame // 触发本次 failover 的流内 failed/error 帧；耗尽时用于错误透传规则匹配
+	AccountSwitchBudget int
+	StreamFailedFrame   *OpenAIStreamFailedFrame // 触发本次 failover 的流内 failed/error 帧；耗尽时用于错误透传规则匹配
 	// ConnectionResetBeforeOutput marks a connection reset/EOF observed after the
 	// upstream connection was established and before any byte reached the client.
 	// The request body is replayable, so it may be retried once on the same

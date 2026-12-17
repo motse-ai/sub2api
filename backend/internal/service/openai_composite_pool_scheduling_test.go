@@ -944,6 +944,12 @@ func TestOpenAICompositePool_PreviousResponseIDCNAndOpenCodePoolOwners(t *testin
 	require.NoError(t, store.BindResponseAccount(poolCtx, groupID, responseID, 38002, time.Hour))
 	singleCtx := context.Background()
 	selection, decision, err = svc.selectAccountWithScheduler(singleCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, "", "", false, PlatformKimi, false, true)
+	// No pool routing pin and no OpenAI store. A strict continuation must
+	// fail without losing the binding. A fresh request can still select Kimi.
+	require.ErrorIs(t, err, ErrNoAvailableAccounts)
+	require.Nil(t, selection)
+	require.False(t, decision.StickyPreviousHit)
+	selection, decision, err = svc.selectAccountWithScheduler(singleCtx, &groupID, "", "", model, nil, OpenAIUpstreamTransportAny, "", "", false, PlatformKimi, false, true)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.False(t, decision.StickyPreviousHit, "单平台 kimi 不得启用 OpenAI previous_response pin")
