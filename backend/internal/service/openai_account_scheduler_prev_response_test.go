@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
@@ -82,26 +83,46 @@ func TestSelectAccountSkipsCompatStoreWhenPreviousResponseCannotMove(t *testing.
 	})
 }
 
-func TestPreviousResponseRequiresNativeWSTransportOrStore(t *testing.T) {
-	cfg := &config.Config{}
-	cfg.Gateway.OpenAIWS.Enabled = true
-	cfg.Gateway.OpenAIWS.APIKeyEnabled = true
-	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
-	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
-	svc := &OpenAIGatewayService{cfg: cfg}
-	account := &Account{
-		Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1,
-		Credentials: map[string]any{
-			"base_url":      "https://compat.example/v1",
-			"model_mapping": map[string]any{"gpt-alias": "MiniMax-M3"},
-		},
-		Extra: map[string]any{"openai_apikey_responses_websockets_v2_mode": OpenAIWSIngressModeCtxPool},
+func TestPreviousResponseWSRequiresTrustedStore(t *testing.T) {
+	for _, advanced := range []bool{false, true} {
+		name := "legacy"
+		if advanced {
+			name = "advanced"
+		}
+		t.Run(name, func(t *testing.T) {
+			resetOpenAIAdvancedSchedulerSettingCacheForTest()
+			t.Cleanup(resetOpenAIAdvancedSchedulerSettingCacheForTest)
+			groupID := int64(22018)
+			a := compositePoolTestAccount(38001, PlatformOpenAI, groupID, 0, nil)
+			a.Credentials = map[string]any{"base_url": "https://compat.example/v1"}
+			a.Extra = map[string]any{"openai_apikey_responses_websockets_v2_mode": OpenAIWSIngressModeCtxPool}
+			accounts := []Account{a}
+			svc := newCompositePoolTestService(accounts, &compositePoolTestCache{})
+			if advanced {
+				svc = newCompositePoolAdvancedTestService(t, accounts, &compositePoolTestCache{})
+			}
+			ws := &svc.cfg.Gateway.OpenAIWS
+			ws.Enabled, ws.APIKeyEnabled, ws.ResponsesWebsocketsV2, ws.ModeRouterV2Enabled = true, true, true, true
+			ctx := context.Background()
+			store := svc.getOpenAIWSStateStore()
+			require.NoError(t, store.BindResponseAccount(ctx, groupID, "resp_ws_owner", a.ID, time.Hour))
+			selectOwner := func() (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+				return svc.SelectAccountWithSchedulerForCapability(ctx, &groupID, "resp_ws_owner", "", "gpt-5.1", nil,
+					OpenAIUpstreamTransportResponsesWebsocketV2Ingress, OpenAIEndpointCapabilityResponses, false, false, true)
+			}
+			selection, _, err := selectOwner()
+			require.ErrorIs(t, err, ErrNoAvailableAccounts)
+			require.Nil(t, selection)
+			a.Credentials["base_url"] = "https://api.openai.com/v1"
+			a.Credentials["model_mapping"] = map[string]any{"gpt-5.1": "MiniMax-M3"}
+			selection, _, err = selectOwner()
+			require.ErrorIs(t, err, ErrNoAvailableAccounts)
+			require.Nil(t, selection)
+			delete(a.Credentials, "model_mapping")
+			selection, decision, err := selectOwner()
+			require.NoError(t, err)
+			require.True(t, decision.StickyPreviousHit)
+			require.Equal(t, a.ID, selection.Account.ID)
+		})
 	}
-	const ws = OpenAIUpstreamTransportResponsesWebsocketV2Ingress
-	require.True(t, svc.supportsPreviousResponseTransport(account, "gpt-5.1", false, "resp_1", false, ws))
-	require.False(t, svc.supportsPreviousResponseTransport(account, "gpt-alias", false, "resp_1", false, ws))
-	require.False(t, svc.supportsPreviousResponseTransport(account, "gpt-5.1", false, "resp_1", false, OpenAIUpstreamTransportHTTPSSE))
-	account.Extra["openai_apikey_responses_websockets_v2_mode"] = OpenAIWSIngressModeHTTPBridge
-	require.False(t, svc.supportsPreviousResponseTransport(account, "gpt-5.1", false, "resp_1", false, ws))
-	require.True(t, svc.supportsPreviousResponseTransport(account, "gpt-5.1", false, "resp_1", true, ws))
 }

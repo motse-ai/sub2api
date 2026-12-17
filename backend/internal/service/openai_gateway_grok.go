@@ -534,10 +534,9 @@ func grokInputTooLargeOverflow(body []byte) (overflow, limit int, ok bool) {
 	return used - limit, limit, true
 }
 
-// trimGrokContextWindowRetryBody sheds just enough of the oldest visible
-// history to cover the overflow xAI reported. Encrypted replay blobs are
-// removed first because they carry no visible meaning; otherwise the oldest
-// input items are shortened or dropped, and the latest item is always kept.
+// trimGrokContextWindowRetryBody removes encrypted replay state and drops
+// whole older input items based on the reported overflow. The latest input
+// item is always kept.
 func trimGrokContextWindowRetryBody(body, upstreamBody []byte) ([]byte, bool, error) {
 	var requestBody map[string]any
 	decoder := json.NewDecoder(bytes.NewReader(body))

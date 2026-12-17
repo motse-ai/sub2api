@@ -75,8 +75,7 @@ func TestOpenAIResponsesWebSocket_FirstFrameContinuationPinsBoundAccountInSticky
 			Concurrency: 2,
 			Priority:    0,
 			Credentials: map[string]any{
-				"api_key":  "sk-preferred",
-				"base_url": preferredUpstream.URL,
+				"api_key": "sk-preferred",
 			},
 			Extra: map[string]any{
 				"openai_apikey_responses_websockets_v2_enabled": true,
@@ -93,8 +92,7 @@ func TestOpenAIResponsesWebSocket_FirstFrameContinuationPinsBoundAccountInSticky
 			Concurrency: 2,
 			Priority:    100,
 			Credentials: map[string]any{
-				"api_key":  "sk-bound",
-				"base_url": boundUpstream.URL,
+				"api_key": "sk-bound",
 			},
 			Extra: map[string]any{
 				"openai_apikey_responses_websockets_v2_enabled": true,
@@ -103,6 +101,8 @@ func TestOpenAIResponsesWebSocket_FirstFrameContinuationPinsBoundAccountInSticky
 		},
 	}
 
+	useLocalOpenAIStoreProxy(t, &accounts[0], preferredUpstream)
+	useLocalOpenAIStoreProxy(t, &accounts[1], boundUpstream)
 	cfg := &config.Config{}
 	cfg.RunMode = config.RunModeSimple
 	cfg.Default.RateMultiplier = 1
