@@ -1855,7 +1855,7 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	if req.RequestedModel != "" && !openAISchedulingModelSupported(ctx, account, req.RequestedModel, req.RequireCompact) {
 		return false, "model_not_supported"
 	}
-	if !accountSupportsOpenAIPreviousResponseContinuation(account, req.RequestedModel, req.RequireCompact, req.PreviousResponseID, req.PreviousResponseCanMove) {
+	if !supportsPreviousResponseTransport(ctx, account, req.RequestedModel, req.RequireCompact, req.PreviousResponseID, req.PreviousResponseCanMove, req.RequiredTransport) {
 		return false, "previous_response_store_unsupported"
 	}
 	if req.GroupID != nil && s != nil && s.service != nil &&
@@ -2336,6 +2336,7 @@ func (s *OpenAIGatewayService) selectLegacyAccountByPreviousResponse(
 	ctx context.Context,
 	groupID *int64,
 	previousResponseID string,
+	previousResponseCanMove bool,
 	sessionHash string,
 	requestedModel string,
 	excludedIDs map[int64]struct{},
@@ -2362,6 +2363,8 @@ func (s *OpenAIGatewayService) selectLegacyAccountByPreviousResponse(
 	scheduler := &defaultOpenAIAccountScheduler{service: s, stats: newOpenAIAccountRuntimeStats()}
 	compatible, _ := scheduler.isAccountRequestCompatibleReason(withOpenAIImageSizeStickyAccount(ctx, account.ID), account, OpenAIAccountScheduleRequest{
 		GroupID:                 groupID,
+		PreviousResponseID:      previousResponseID,
+		PreviousResponseCanMove: previousResponseCanMove,
 		Platform:                platform,
 		RequestedModel:          requestedModel,
 		RequiredTransport:       requiredTransport,
@@ -2419,7 +2422,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 	scheduler := s.getOpenAIAccountScheduler(ctx)
 	if scheduler == nil {
 		decision.Layer = openAIAccountScheduleLayerLoadBalance
-		if selection, hit, err := s.selectLegacyAccountByPreviousResponse(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform); err != nil {
+		if selection, hit, err := s.selectLegacyAccountByPreviousResponse(ctx, groupID, previousResponseID, previousResponseCanMove, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform); err != nil {
 			return nil, decision, err
 		} else if hit {
 			decision.Layer = openAIAccountScheduleLayerPreviousResponse
@@ -2477,6 +2480,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 				ExcludedIDs:             excludedIDs,
 				RequirePrivacySet:       s.openAIGroupRequiresPrivacySet(ctx, groupID),
 				PreviousResponseID:      previousResponseID,
+				PreviousResponseCanMove: previousResponseCanMove,
 			}, &decision)
 			if pinErr != nil {
 				return nil, decision, pinErr
@@ -2500,7 +2504,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 					return selection, decision, nil
 				}
 				if accountSupportsOpenAICapabilities(selection.Account, requiredCapability, requiredImageCapability) &&
-					accountSupportsOpenAIPreviousResponseContinuation(selection.Account, requestedModel, requireCompact, previousResponseID, previousResponseCanMove) {
+					supportsPreviousResponseTransport(ctx, selection.Account, requestedModel, requireCompact, previousResponseID, previousResponseCanMove, requiredTransport) {
 					applyLegacySelectionDecision(&decision, selection)
 					return selection, decision, nil
 				}
@@ -2528,7 +2532,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 			}
 			if s.isOpenAIAccountTransportCompatible(selection.Account, requiredTransport) &&
 				accountSupportsOpenAICapabilities(selection.Account, requiredCapability, requiredImageCapability) &&
-				accountSupportsOpenAIPreviousResponseContinuation(selection.Account, requestedModel, requireCompact, previousResponseID, previousResponseCanMove) {
+				supportsPreviousResponseTransport(ctx, selection.Account, requestedModel, requireCompact, previousResponseID, previousResponseCanMove, requiredTransport) {
 				applyLegacySelectionDecision(&decision, selection)
 				return selection, decision, nil
 			}
@@ -2605,6 +2609,16 @@ func cloneExcludedAccountIDs(excludedIDs map[int64]struct{}) map[int64]struct{} 
 		cloned[id] = struct{}{}
 	}
 	return cloned
+}
+
+// HTTP pools also use previous_response_id for routing affinity. The handler
+// requires an actual owner hit and checks replay coverage on stateless endpoints.
+// WS needs a trusted store unless the client supplied the full turn.
+func supportsPreviousResponseTransport(ctx context.Context, account *Account, model string, compact bool, previousID string, canMove bool, transport OpenAIUpstreamTransport) bool {
+	if (transport == OpenAIUpstreamTransportAny || transport == OpenAIUpstreamTransportHTTPSSE) && openAICompositePoolHTTPResponsesOwner(ctx, account) {
+		return true
+	}
+	return accountSupportsOpenAIPreviousResponseContinuation(account, model, compact, previousID, canMove)
 }
 
 func (s *OpenAIGatewayService) isOpenAIAccountTransportCompatible(account *Account, requiredTransport OpenAIUpstreamTransport) bool {

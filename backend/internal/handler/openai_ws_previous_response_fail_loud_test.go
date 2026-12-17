@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +18,17 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+// Keep the official store identity for scheduling, but terminate every
+// WebSocket upgrade at the local test server acting as an HTTP proxy.
+func useLocalOpenAIStoreProxy(t *testing.T, account *service.Account, upstream *httptest.Server) {
+	t.Helper()
+	addr, ok := upstream.Listener.Addr().(*net.TCPAddr)
+	require.True(t, ok, "local WebSocket test proxy must listen on TCP")
+	account.Credentials["base_url"] = "http://api.openai.com/v1"
+	account.Proxy = &service.Proxy{ID: account.ID, Protocol: "http", Host: addr.IP.String(), Port: addr.Port, Status: service.StatusActive}
+	account.ProxyID = &account.Proxy.ID
+}
 
 func TestOpenAIResponsesWebSocket_FirstFrameStickyMissFailsLoudlyWithPreviousResponseNotFound(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -40,8 +52,7 @@ func TestOpenAIResponsesWebSocket_FirstFrameStickyMissFailsLoudlyWithPreviousRes
 			Concurrency: 2,
 			Priority:    1,
 			Credentials: map[string]any{
-				"api_key":  "sk-first",
-				"base_url": upstream.URL,
+				"api_key": "sk-first",
 			},
 			Extra: map[string]any{
 				"openai_apikey_responses_websockets_v2_enabled": true,
@@ -50,6 +61,7 @@ func TestOpenAIResponsesWebSocket_FirstFrameStickyMissFailsLoudlyWithPreviousRes
 		},
 	}
 
+	useLocalOpenAIStoreProxy(t, &accounts[0], upstream)
 	cfg := &config.Config{}
 	cfg.RunMode = config.RunModeSimple
 	cfg.Default.RateMultiplier = 1
@@ -203,8 +215,7 @@ func TestOpenAIResponsesWebSocket_FirstFrameStickyHitContinuesWithPreviousRespon
 			Concurrency: 2,
 			Priority:    1,
 			Credentials: map[string]any{
-				"api_key":  "sk-first",
-				"base_url": upstream.URL,
+				"api_key": "sk-first",
 			},
 			Extra: map[string]any{
 				"openai_apikey_responses_websockets_v2_enabled": true,
@@ -213,6 +224,7 @@ func TestOpenAIResponsesWebSocket_FirstFrameStickyHitContinuesWithPreviousRespon
 		},
 	}
 
+	useLocalOpenAIStoreProxy(t, &accounts[0], upstream)
 	cfg := &config.Config{}
 	cfg.RunMode = config.RunModeSimple
 	cfg.Default.RateMultiplier = 1

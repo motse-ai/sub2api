@@ -808,12 +808,13 @@ func TestOpenAIGatewayService_Forward_HTTPPreservesPreviousResponseIDForAPIKey(t
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": "https://example.com",
+			"base_url": "https://api.openai.com/v1",
 		},
 		Extra: map[string]any{"use_responses_api": true},
 	}
 
 	for _, body := range [][]byte{
+		[]byte(`{"model":"gpt-5","stream":false,"previous_response_id":"resp_owned","input":"hi"}`),
 		[]byte(`{"model":"gpt-5","stream":false,"previous_response_id":"","input":"hi"}`),
 		[]byte(`{"model":"gpt-5","stream":false,"previous_response_id":null,"input":"hi"}`),
 	} {
@@ -834,6 +835,7 @@ func TestOpenAIGatewayService_Forward_HTTPPreservesPreviousResponseIDForAPIKey(t
 		require.NoError(t, err)
 		require.NotNil(t, result)
 		require.True(t, gjson.GetBytes(upstream.lastBody, "previous_response_id").Exists())
+		require.Equal(t, gjson.GetBytes(body, "previous_response_id").Raw, gjson.GetBytes(upstream.lastBody, "previous_response_id").Raw)
 	}
 }
 

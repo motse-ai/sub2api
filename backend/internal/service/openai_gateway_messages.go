@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -80,8 +81,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		// 不支持 Responses 的其他 APIKey 账号，均将 Messages 转为 CC。
 		return s.forwardAnthropicViaRawChatCompletions(ctx, c, account, body, defaultMappedModel)
 	}
-	// Responses 探针为 true 的 OpenAI 账号包着 DeepSeek/Kimi/GLM 时，仍要走 CC，
-	// 否则 thinking 回放会在工具轮 400。
+	// 工具轮需要回传无签名 thinking，不能让 Responses 桥丢掉它。
 	if shouldForwardAnthropicMessagesViaRawChatCompletionsForPassback(account, body, defaultMappedModel) {
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 		return s.forwardAnthropicViaRawChatCompletions(ctx, c, account, body, defaultMappedModel)
@@ -1641,23 +1641,45 @@ func copyOpenAIUsageFromResponsesUsage(usage *apicompat.ResponsesUsage) OpenAIUs
 	return result
 }
 
-// shouldForwardAnthropicMessagesViaRawChatCompletionsForPassback forces
-// /v1/messages through Anthropic→Chat Completions when the resolved upstream
-// model requires thinking passback (DeepSeek, Kimi, GLM, …).
-//
-// OpenAI-platform accounts that wrap those models often have
-// Extra.openai_responses_supported=true from a probe. The Responses bridge
-// drops unsigned thinking blocks, so the next tool turn 400s with
-// "reasoning_content in the thinking mode must be passed back". The Chat
-// Completions bridge already folds thinking → reasoning_content.
+// Responses drops unsigned thinking. Keep passback models on Chat Completions
+// throughout tool use, even if the account normally prefers Responses.
 func shouldForwardAnthropicMessagesViaRawChatCompletionsForPassback(account *Account, body []byte, defaultMappedModel string) bool {
+	if account == nil {
+		return false
+	}
 	requested := NormalizeOpenAICompatRequestedModel(gjson.GetBytes(body, "model").String())
 	if requested == "" {
 		requested = NormalizeOpenAICompatRequestedModel(defaultMappedModel)
 	}
 	billing := resolveOpenAIForwardModel(account, requested, defaultMappedModel)
 	upstream := normalizeOpenAIModelForUpstream(account, billing)
-	return ResolveThinkingProtocol(upstream) == ThinkingProtocolPassbackRequired ||
-		ResolveThinkingProtocol(billing) == ThinkingProtocolPassbackRequired ||
-		ResolveThinkingProtocol(requested) == ThinkingProtocolPassbackRequired
+	if ResolveThinkingProtocol(upstream) != ThinkingProtocolPassbackRequired &&
+		ResolveThinkingProtocol(billing) != ThinkingProtocolPassbackRequired &&
+		ResolveThinkingProtocol(requested) != ThinkingProtocolPassbackRequired {
+		return false
+	}
+	mode, _ := account.Extra[openai_compat.ExtraKeyResponsesMode].(string)
+	if account.IsOpenAIApiKey() && openai_compat.NormalizeResponsesSupportMode(mode) == openai_compat.ResponsesSupportModeAuto {
+		return true
+	}
+	root := parseRawJSONView(body)
+	if gjsonArrayHasElements(root.Get("tools")) {
+		return true
+	}
+	// A follow-up may omit tools but still carry earlier reasoning and calls.
+	replay := false
+	root.Get("messages").ForEach(func(_, msg gjson.Result) bool {
+		content := msg.Get("content")
+		if content.IsArray() {
+			content.ForEach(func(_, block gjson.Result) bool {
+				switch block.Get("type").String() {
+				case "tool_use", "tool_result", "thinking", "redacted_thinking":
+					replay = true
+				}
+				return !replay
+			})
+		}
+		return !replay
+	})
+	return replay
 }

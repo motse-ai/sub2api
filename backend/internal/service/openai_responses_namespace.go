@@ -269,8 +269,7 @@ func openAIResponsesDeclaredToolNamespaces(body []byte) map[string]string {
 		}
 		index[name] = namespace
 	}
-	var scanTools func(tools gjson.Result)
-	scanTools = func(tools gjson.Result) {
+	scanTools := func(tools gjson.Result) {
 		if !tools.IsArray() {
 			return
 		}

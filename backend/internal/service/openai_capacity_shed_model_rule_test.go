@@ -125,7 +125,6 @@ func TestOpenAICapacityShedModelRule_ProtectionBoundaries(t *testing.T) {
 		{"disabled", func(a *Account, _ map[string]any) { a.Credentials["temp_unschedulable_enabled"] = false }, "gpt-6.1-sol"},
 		{"no_rules", func(a *Account, _ map[string]any) { delete(a.Credentials, "temp_unschedulable_rules") }, "gpt-6.1-sol"},
 		{"unknown_model", func(*Account, map[string]any) {}, ""},
-		{"account_scope", func(_ *Account, r map[string]any) { r["scope"] = TempUnschedScopeAccount }, "gpt-6.1-sol"},
 		{"legacy_scope", func(_ *Account, r map[string]any) { delete(r, "scope") }, "gpt-6.1-sol"},
 		{"keyword_mismatch", func(_ *Account, r map[string]any) { r["keywords"] = []any{"other error"} }, "gpt-6.1-sol"},
 		{"status_mismatch", func(_ *Account, r map[string]any) { r["error_code"] = http.StatusBadGateway }, "gpt-6.1-sol"},
@@ -150,6 +149,22 @@ func TestOpenAICapacityShedModelRule_ProtectionBoundaries(t *testing.T) {
 			require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
 		})
 	}
+}
+
+func TestOpenAICapacityShedModelRule_ExplicitAccountScope(t *testing.T) {
+	account := openAICapacityShedModelRuleAccount(AccountTypeAPIKey)
+	rule := account.Credentials["temp_unschedulable_rules"].([]any)[0].(map[string]any)
+	rule["scope"] = TempUnschedScopeAccount
+	repo := &modelNotFoundAccountRepoStub{}
+	svc := &OpenAIGatewayService{rateLimitService: &RateLimitService{accountRepo: repo}}
+	svc.rateLimitService.SetAccountRuntimeBlocker(svc)
+	payload := []byte(`{"type":"error","error":{"code":"server_is_overloaded","message":"overloaded"}}`)
+	failover := svc.newOpenAIStreamFailoverErrorWithModel(nil, account, false, "", payload, "overloaded", "gpt-6.1-sol")
+	require.False(t, failover.RetryableOnSameAccount)
+	require.True(t, failover.RequestScopedTransient)
+	require.Empty(t, repo.modelRateLimitCalls)
+	require.Equal(t, 1, repo.tempCalls)
+	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
 }
 
 func TestOpenAICapacityShedModelRule_WriteFailureDoesNotBlockAccount(t *testing.T) {

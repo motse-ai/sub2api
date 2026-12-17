@@ -175,6 +175,11 @@ func accountSupportsOpenAIPreviousResponseContinuation(account *Account, request
 	if strings.TrimSpace(previousResponseID) == "" || previousResponseCanMove {
 		return true
 	}
+	return SupportsOpenAIResponseStore(account, requestedModel, requireCompact)
+}
+
+// SupportsOpenAIResponseStore uses the same mapped model and endpoint as forwarding.
+func SupportsOpenAIResponseStore(account *Account, requestedModel string, requireCompact bool) bool {
 	upstreamModel := resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)
 	return shouldKeepOpenAIResponsesPreviousResponseID(account, upstreamModel)
 }

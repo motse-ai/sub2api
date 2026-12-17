@@ -260,13 +260,11 @@ func TestFixedCNResponsesProtocolOverridesStaleChatMode(t *testing.T) {
 			err := tc.forward(svc, adaptiveProtocolTestContext(tc.path, tc.body), account, tc.body)
 
 			require.Error(t, err)
-			wantURL := "http://responses.example/responses"
-			if tc.name == "messages" {
-				// DeepSeek /v1/messages must stay on Chat Completions so unsigned
-				// thinking can be passed back as reasoning_content.
-				wantURL = "http://responses.example/v1/chat/completions"
-			}
-			require.Equal(t, wantURL, upstream.lastReq.URL.String())
+			// A fixed provider endpoint takes precedence over the old OpenAI
+			// mode flag, including ordinary Messages requests.
+			require.Equal(t, "http://responses.example/responses", upstream.lastReq.URL.String())
+			require.True(t, gjson.GetBytes(upstream.lastBody, "input").Exists())
+			require.False(t, gjson.GetBytes(upstream.lastBody, "messages").Exists())
 		})
 	}
 }
