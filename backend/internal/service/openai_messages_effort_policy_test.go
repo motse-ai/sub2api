@@ -171,6 +171,9 @@ func TestMessagesDeepSeekDefaultEffort(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("chat=%t/%s", chat, test.name), func(t *testing.T) {
 				account := rawGPT56ResponsesAPIKeyAccount(model, model)
+				// Automatic DeepSeek routing uses Chat Completions for thinking passback.
+				// Pin each endpoint to exercise both effort encodings.
+				account.Extra = map[string]any{openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceResponses)}
 				endpoint, effortPath := "/responses", "reasoning.effort"
 				response := openAICompatSSECompletedResponse("resp_effort", model)
 				if chat {

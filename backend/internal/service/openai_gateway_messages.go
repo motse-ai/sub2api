@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -1651,6 +1652,15 @@ func copyOpenAIUsageFromResponsesUsage(usage *apicompat.ResponsesUsage) OpenAIUs
 // "reasoning_content in the thinking mode must be passed back". The Chat
 // Completions bridge already folds thinking → reasoning_content.
 func shouldForwardAnthropicMessagesViaRawChatCompletionsForPassback(account *Account, body []byte, defaultMappedModel string) bool {
+	// This fallback only overrides automatic probing on OpenAI-compatible
+	// API keys. Other providers and pinned protocols use the routing decision above.
+	if account == nil || !account.IsOpenAIApiKey() {
+		return false
+	}
+	mode, _ := account.Extra[openai_compat.ExtraKeyResponsesMode].(string)
+	if openai_compat.NormalizeResponsesSupportMode(mode) != openai_compat.ResponsesSupportModeAuto {
+		return false
+	}
 	requested := NormalizeOpenAICompatRequestedModel(gjson.GetBytes(body, "model").String())
 	if requested == "" {
 		requested = NormalizeOpenAICompatRequestedModel(defaultMappedModel)
