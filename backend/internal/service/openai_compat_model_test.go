@@ -953,15 +953,17 @@ func TestOpenAICompatPreviousResponseUnavailableRecognitionIsStrict(t *testing.T
 	require.False(t, isOpenAICompatPreviousResponseNotFound(http.StatusBadRequest, "previous_response_id is not available for this project", nil))
 }
 
-func TestForwardAsAnthropic_ContinuationRetryKeepsUserRequestAcrossToolCalls(t *testing.T) {
+func TestForwardAsAnthropic_ReplayKeepsUserRequestAcrossToolCalls(t *testing.T) {
 	t.Parallel()
-	const request = "Design the opening banner; wait for my confirmation before generating."
+	const request = "Prepare four scenes using the third photo for product shape. Wait for confirmation."
+	const uploads = "Uploads in order: front.png, details.png, white-background.png"
 	messages := []string{
 		`{"role":"user","content":"unrelated earlier task"}`,
 		`{"role":"assistant","content":"earlier answer"}`,
-		`{"role":"user","content":[{"type":"text","text":"` + request + `"}]}`,
+		`{"role":"user","content":[{"type":"text","text":"` + uploads + `"},{"type":"text","text":"` + request + `"}]}`,
 	}
-	for i := 1; i <= 7; i++ {
+	const longChain = 100
+	for i := 1; i <= longChain; i++ {
 		result := fmt.Sprintf(`{"type":"tool_result","tool_use_id":"call_%d","content":"reference found"}`, i)
 		if i == 6 {
 			result += `,{"type":"text","text":"Additional tool instructions"}`
@@ -971,17 +973,31 @@ func TestForwardAsAnthropic_ContinuationRetryKeepsUserRequestAcrossToolCalls(t *
 			`{"role":"user","content":[`+result+`]}`,
 		)
 	}
-	body := []byte(`{"model":"gpt-5.5","max_tokens":128,"messages":[` + strings.Join(messages, ",") + `],"tools":[{"name":"lookup","input_schema":{"type":"object"}}]}`)
 	const cacheKey = "tool-heavy-session"
-	for _, retry := range []bool{false, true} {
-		t.Run(fmt.Sprintf("continuation_retry=%t", retry), func(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, model string
+		pairs             int
+		retry             bool
+	}{
+		{"anthropic ingress at window boundary", "/anthropic/v1/messages", "gpt-6-luna", 6, false},
+		{"anthropic ingress after another tool", "/anthropic/v1/messages", "gpt-6-luna", 7, false},
+		{"long tool chain", "/anthropic/v1/messages", "gpt-6-luna", longChain, false},
+		{"no cached response", "/v1/messages", "gpt-5.5", 7, false},
+		{"expired response", "/v1/messages", "gpt-5.5", 7, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			history := messages[:3+2*tc.pairs]
+			body := []byte(`{"model":"` + tc.model + `","max_tokens":128,"messages":[` + strings.Join(history, ",") + `],"tools":[{"name":"lookup","input_schema":{"type":"object"}}]}`)
 			upstream := &httpUpstreamRecorder{}
 			svc := &OpenAIGatewayService{httpUpstream: upstream, cfg: &config.Config{}}
 			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"}}
 			ctx := context.Background()
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
-			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
-			if retry {
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(body))
+			if tc.path == "/anthropic/v1/messages" {
+				MarkAnthropicCompatIngress(c)
+			}
+			if tc.retry {
 				svc.bindOpenAICompatSessionResponseID(ctx, c, account, cacheKey, "resp_expired")
 				upstream.responses = append(upstream.responses, &http.Response{
 					StatusCode: http.StatusNotFound,
@@ -989,10 +1005,10 @@ func TestForwardAsAnthropic_ContinuationRetryKeepsUserRequestAcrossToolCalls(t *
 					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"previous_response_not_found","message":"Previous response not found"}}`)),
 				})
 			}
-			upstream.responses = append(upstream.responses, openAICompatSSECompletedResponse("resp_ok", "gpt-5.5"))
-			_, err := svc.ForwardAsAnthropic(ctx, c, account, body, cacheKey, "gpt-5.5")
+			upstream.responses = append(upstream.responses, openAICompatSSECompletedResponse("resp_ok", tc.model))
+			_, err := svc.ForwardAsAnthropic(ctx, c, account, body, cacheKey, tc.model)
 			require.NoError(t, err)
-			if retry {
+			if tc.retry {
 				require.Len(t, upstream.bodies, 2)
 				require.Equal(t, "resp_expired", gjson.GetBytes(upstream.bodies[0], "previous_response_id").String())
 			} else {
@@ -1003,17 +1019,20 @@ func TestForwardAsAnthropic_ContinuationRetryKeepsUserRequestAcrossToolCalls(t *
 			input := gjson.GetBytes(last, "input")
 			require.NotContains(t, input.Raw, "unrelated earlier task")
 			require.Contains(t, input.Raw, "Additional tool instructions")
-			if !retry {
-				require.NotContains(t, input.Raw, request)
-				return
-			}
-			require.Equal(t, request, input.Get("1.content.0.text").Str)
+			require.Equal(t, uploads, input.Get("1.content.0.text").Str)
+			require.Equal(t, request, input.Get("1.content.1.text").Str)
+			require.Equal(t, 1, strings.Count(input.Raw, request))
 			calls := input.Get("#(type==function_call)#.call_id").Array()
 			results := input.Get("#(type==function_call_output)#.call_id").Array()
-			require.Len(t, calls, 7)
-			require.Len(t, results, 7)
+			// Ordinary replay keeps recent pairs. A continuation retry rebuilds the turn.
+			pairs := tc.pairs
+			if !tc.retry {
+				pairs = min(pairs, openAICompatAnthropicReplayMaxTailMessages/2)
+			}
+			require.Len(t, calls, pairs)
+			require.Len(t, results, pairs)
 			for i := range calls {
-				require.Equal(t, fmt.Sprintf("call_%d", i+1), calls[i].Str)
+				require.Equal(t, fmt.Sprintf("call_%d", tc.pairs-pairs+i+1), calls[i].Str)
 				require.Equal(t, calls[i].Str, results[i].Str)
 			}
 		})
