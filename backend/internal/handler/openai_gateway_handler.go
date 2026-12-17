@@ -2136,7 +2136,7 @@ func truncateLogToken(value string) string {
 		if r < 0x20 || r == 0x7f {
 			r = ' '
 		}
-		b.WriteRune(r)
+		_, _ = b.WriteRune(r)
 		n++
 	}
 	return b.String()

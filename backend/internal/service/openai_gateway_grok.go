@@ -516,12 +516,6 @@ func stripAnthropicThinkingSignatures(body []byte) ([]byte, bool) {
 	return out, true
 }
 
-// grokContextWindowTrimTargetBytes is how much visible text one retry sheds
-// per overflow token. Production history measured about 4.4 bytes per token,
-// so 4 left a 42-token remainder. Two bytes per token clears that remainder
-// while still dropping only the oldest history.
-const grokContextWindowTrimTargetBytes = 2
-
 var grokInputTooLargeOverflowPattern = regexp.MustCompile(`\((\d+)\s+tokens\s*>\s*(\d+)\s+tokens\)`)
 
 func grokInputTooLargeOverflow(body []byte) (overflow, limit int, ok bool) {
@@ -668,43 +662,6 @@ func grokInputCallGroup(items []any, index int) bool {
 	default:
 		return false
 	}
-}
-
-func grokInputVisibleBytes(item any) int {
-	encoded, err := json.Marshal(item)
-	if err != nil {
-		return 0
-	}
-	return len(encoded)
-}
-
-func shortenGrokInputItem(item any, bytesToDrop int) bool {
-	inputItem, ok := item.(map[string]any)
-	if !ok || bytesToDrop <= 0 {
-		return false
-	}
-	switch content := inputItem["content"].(type) {
-	case string:
-		if len(content) <= bytesToDrop {
-			return false
-		}
-		inputItem["content"] = content[bytesToDrop:]
-		return true
-	case []any:
-		for _, rawPart := range content {
-			part, ok := rawPart.(map[string]any)
-			if !ok {
-				continue
-			}
-			text, ok := part["text"].(string)
-			if !ok || len(text) <= bytesToDrop {
-				continue
-			}
-			part["text"] = text[bytesToDrop:]
-			return true
-		}
-	}
-	return false
 }
 
 // trimGrokEncryptedReplayState removes encrypted replay blobs while keeping
