@@ -475,6 +475,44 @@ func TestOpenAICompositePool_AllTransientUnavailableKeepsNoCapacityError(t *test
 
 // ---- h. previous_response_id pin 归属保持 ----
 
+// Only a self-contained request can be scheduled on a compatible provider
+// without an OpenAI response store. A pin alone cannot reconstruct tool history.
+func TestOpenAICompositePool_StrictDeltaCannotFailOverToCompatAccount(t *testing.T) {
+	for _, scheduler := range []string{"legacy", "advanced"} {
+		t.Run(scheduler, func(t *testing.T) {
+			resetOpenAIAdvancedSchedulerSettingCacheForTest()
+			t.Cleanup(resetOpenAIAdvancedSchedulerSettingCacheForTest)
+			groupID := int64(22018)
+			ctx := WithCompositeCandidatePlatforms(context.Background(), []string{PlatformDeepseek, PlatformKimi})
+			accounts := []Account{
+				compositePoolTestAccount(38001, PlatformDeepseek, groupID, 0, map[string]any{"my-model": "deepseek-chat"}),
+				compositePoolTestAccount(38002, PlatformKimi, groupID, 1, map[string]any{"my-model": "kimi-chat"}),
+			}
+			svc := newCompositePoolTestService(accounts, &compositePoolTestCache{})
+			if scheduler == "advanced" {
+				svc = newCompositePoolAdvancedTestService(t, accounts, &compositePoolTestCache{})
+			}
+			store := svc.getOpenAIWSStateStore()
+			require.NoError(t, store.BindResponseAccount(ctx, groupID, "resp_pinned", 38001, time.Hour))
+			excluded := map[int64]struct{}{38001: {}}
+			selection, _, err := svc.SelectAccountWithScheduler(ctx, &groupID, "resp_pinned", "", "my-model", excluded, OpenAIUpstreamTransportAny, false)
+			require.ErrorIs(t, err, ErrNoAvailableAccounts)
+			require.Nil(t, selection)
+			owner, err := store.GetResponseAccount(ctx, groupID, "resp_pinned")
+			require.NoError(t, err)
+			require.EqualValues(t, 38001, owner)
+		})
+	}
+}
+
+// These fallback cases replay the full turn, so a missing pin can fall
+// back to a different provider. The strict delta case is covered above.
+func selectPoolWithFullInput(ctx context.Context, svc *OpenAIGatewayService, groupID int64, responseID, sessionHash, model string, excluded map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	const previousResponseCanMove = true
+	return svc.SelectAccountWithSchedulerForCapability(ctx, &groupID, responseID, sessionHash, model, excluded,
+		OpenAIUpstreamTransportAny, "", false, previousResponseCanMove, true)
+}
+
 func TestOpenAICompositePool_PreviousResponseIDPinStaysWithOwnerAccount(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 	defer resetOpenAIAdvancedSchedulerSettingCacheForTest()
@@ -521,7 +559,7 @@ func TestOpenAICompositePool_PreviousResponseIDPinStaysWithOwnerAccount(t *testi
 	repo.accounts[0].Schedulable = false
 	svc, store = buildSvc(t, repo)
 	require.NoError(t, store.BindResponseAccount(ctx, groupID, responseID, 33001, time.Hour))
-	selection, decision, err = svc.SelectAccountWithScheduler(ctx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(ctx, svc, groupID, responseID, "", model, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.EqualValues(t, 33002, selection.Account.ID)
@@ -544,7 +582,7 @@ func TestOpenAICompositePool_PreviousResponseIDPinStaysWithOwnerAccount(t *testi
 	require.NotNil(t, store)
 	require.NoError(t, store.BindResponseAccount(ctx, groupID, responseID, 33001, time.Hour))
 	narrowCtx := WithCompositeCandidatePlatforms(context.Background(), []string{PlatformDeepseek})
-	selection, decision, err = svc.SelectAccountWithScheduler(narrowCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(narrowCtx, svc, groupID, responseID, "", model, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.EqualValues(t, 33002, selection.Account.ID)
@@ -565,7 +603,7 @@ func TestOpenAICompositePool_PreviousResponseIDPinStaysWithOwnerAccount(t *testi
 	svc, store = buildSvc(t, repo)
 	require.NoError(t, store.BindResponseAccount(ctx, groupID, responseID, 33001, time.Hour))
 	excluded := map[int64]struct{}{33001: {}}
-	selection, decision, err = svc.SelectAccountWithScheduler(ctx, &groupID, responseID, "", model, excluded, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(ctx, svc, groupID, responseID, "", model, excluded)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.EqualValues(t, 33002, selection.Account.ID)
@@ -582,7 +620,7 @@ func TestOpenAICompositePool_PreviousResponseIDPinStaysWithOwnerAccount(t *testi
 	sessionHash := "sesspoolh00000001"
 	require.NoError(t, store.BindResponseAccount(ctx, groupID, responseID, 33001, time.Hour))
 	require.NoError(t, svc.BindStickySession(ctx, &groupID, sessionHash, 33001))
-	selection, decision, err = svc.SelectAccountWithScheduler(ctx, &groupID, responseID, sessionHash, model, nil, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(ctx, svc, groupID, responseID, sessionHash, model, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.EqualValues(t, 33002, selection.Account.ID)
@@ -848,7 +886,7 @@ func TestOpenAICompositePool_PreviousResponseIDCNAndOpenCodePoolOwners(t *testin
 	repo := &compositePoolTestRepo{accounts: newAccounts()}
 	svc, store := buildSvc(t, repo.accounts)
 	require.NoError(t, store.BindResponseAccount(poolCtx, groupID, responseID, 38001, time.Hour))
-	selection, decision, err := svc.SelectAccountWithScheduler(poolCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, false)
+	selection, decision, err := selectPoolWithFullInput(poolCtx, svc, groupID, responseID, "", model, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.EqualValues(t, 38001, selection.Account.ID)
@@ -861,7 +899,7 @@ func TestOpenAICompositePool_PreviousResponseIDCNAndOpenCodePoolOwners(t *testin
 	repo = &compositePoolTestRepo{accounts: newAccounts()}
 	svc, store = buildSvc(t, repo.accounts)
 	require.NoError(t, store.BindResponseAccount(poolCtx, groupID, responseID, 38003, time.Hour))
-	selection, decision, err = svc.SelectAccountWithScheduler(poolCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(poolCtx, svc, groupID, responseID, "", model, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.EqualValues(t, 38003, selection.Account.ID)
@@ -872,7 +910,7 @@ func TestOpenAICompositePool_PreviousResponseIDCNAndOpenCodePoolOwners(t *testin
 	svc, store = buildSvc(t, repo.accounts)
 	require.NoError(t, store.BindResponseAccount(poolCtx, groupID, responseID, 38002, time.Hour))
 	narrowCtx := WithCompositeCandidatePlatforms(context.Background(), []string{PlatformDeepseek})
-	selection, decision, err = svc.SelectAccountWithScheduler(narrowCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(narrowCtx, svc, groupID, responseID, "", model, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.EqualValues(t, 38001, selection.Account.ID)
@@ -886,7 +924,7 @@ func TestOpenAICompositePool_PreviousResponseIDCNAndOpenCodePoolOwners(t *testin
 	svc, store = buildSvc(t, repo.accounts)
 	require.NoError(t, store.BindResponseAccount(poolCtx, groupID, responseID, 38001, time.Hour))
 	repo.accounts[0].GroupIDs = []int64{22099}
-	selection, decision, err = svc.SelectAccountWithScheduler(poolCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(poolCtx, svc, groupID, responseID, "", model, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.NotEqualValues(t, 38001, selection.Account.ID)
@@ -900,7 +938,7 @@ func TestOpenAICompositePool_PreviousResponseIDCNAndOpenCodePoolOwners(t *testin
 	svc, store = buildSvc(t, repo.accounts)
 	require.NoError(t, store.BindResponseAccount(poolCtx, groupID, responseID, 38001, time.Hour))
 	repo.accounts[0].Credentials = map[string]any{"model_mapping": map[string]any{"gpt-5.1": "x"}}
-	selection, decision, err = svc.SelectAccountWithScheduler(poolCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(poolCtx, svc, groupID, responseID, "", model, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.NotEqualValues(t, 38001, selection.Account.ID)
@@ -916,7 +954,7 @@ func TestOpenAICompositePool_PreviousResponseIDCNAndOpenCodePoolOwners(t *testin
 	expiredAt := time.Now().Add(-time.Hour)
 	repo.accounts[0].AutoPauseOnExpired = true
 	repo.accounts[0].ExpiresAt = &expiredAt
-	selection, decision, err = svc.SelectAccountWithScheduler(poolCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(poolCtx, svc, groupID, responseID, "", model, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.False(t, decision.StickyPreviousHit)
@@ -929,7 +967,7 @@ func TestOpenAICompositePool_PreviousResponseIDCNAndOpenCodePoolOwners(t *testin
 	svc, store = buildSvc(t, repo.accounts)
 	require.NoError(t, store.BindResponseAccount(poolCtx, groupID, responseID, 38001, time.Hour))
 	excluded := map[int64]struct{}{38001: {}}
-	selection, decision, err = svc.SelectAccountWithScheduler(poolCtx, &groupID, responseID, "", model, excluded, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(poolCtx, svc, groupID, responseID, "", model, excluded)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.NotEqualValues(t, 38001, selection.Account.ID)
@@ -943,7 +981,7 @@ func TestOpenAICompositePool_PreviousResponseIDCNAndOpenCodePoolOwners(t *testin
 	svc, store = buildSvc(t, repo.accounts)
 	require.NoError(t, store.BindResponseAccount(poolCtx, groupID, responseID, 38002, time.Hour))
 	singleCtx := context.Background()
-	selection, decision, err = svc.selectAccountWithScheduler(singleCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, "", "", false, PlatformKimi, false, true)
+	selection, decision, err = svc.selectAccountWithScheduler(singleCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, "", "", false, PlatformKimi, true, true)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.False(t, decision.StickyPreviousHit, "单平台 kimi 不得启用 OpenAI previous_response pin")
@@ -957,7 +995,7 @@ func TestOpenAICompositePool_PreviousResponseIDCNAndOpenCodePoolOwners(t *testin
 	repo = &compositePoolTestRepo{accounts: append(newAccounts(), oauthAccount)}
 	svc, store = buildSvc(t, repo.accounts)
 	require.NoError(t, store.BindResponseAccount(poolCtx, groupID, responseID, 38004, time.Hour))
-	selection, decision, err = svc.SelectAccountWithScheduler(poolCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(poolCtx, svc, groupID, responseID, "", model, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.False(t, decision.StickyPreviousHit, "OAuth 续链状态属 WSv2 session，HTTP 池路径不得复用")
@@ -972,7 +1010,7 @@ func TestOpenAICompositePool_PreviousResponseIDCNAndOpenCodePoolOwners(t *testin
 	svc, store = buildSvc(t, repo.accounts)
 	grokPoolCtx := WithCompositeCandidatePlatforms(context.Background(), []string{PlatformDeepseek, PlatformGrok})
 	require.NoError(t, store.BindResponseAccount(grokPoolCtx, groupID, responseID, 38005, time.Hour))
-	selection, decision, err = svc.SelectAccountWithScheduler(grokPoolCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(grokPoolCtx, svc, groupID, responseID, "", model, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.EqualValues(t, 38005, selection.Account.ID)
@@ -985,7 +1023,7 @@ func TestOpenAICompositePool_PreviousResponseIDCNAndOpenCodePoolOwners(t *testin
 	repo = &compositePoolTestRepo{accounts: append(newAccounts(), grokAccount)}
 	svc, store = buildSvc(t, repo.accounts)
 	require.NoError(t, store.BindResponseAccount(grokPoolCtx, groupID, responseID, 38005, time.Hour))
-	selection, decision, err = svc.SelectAccountWithScheduler(narrowCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(narrowCtx, svc, groupID, responseID, "", model, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.False(t, decision.StickyPreviousHit)
@@ -1067,7 +1105,7 @@ func TestOpenAICompositePool_LegacySchedulerPoolPreviousResponseIDOwners(t *test
 	repo = &compositePoolTestRepo{accounts: newAccounts()}
 	svc, _ = buildSvc(t, repo.accounts)
 	repo.accounts[1].Priority = -1
-	selection, decision, err = svc.SelectAccountWithScheduler(poolCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(poolCtx, svc, groupID, responseID, "", model, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.EqualValues(t, 39002, selection.Account.ID)
@@ -1078,7 +1116,7 @@ func TestOpenAICompositePool_LegacySchedulerPoolPreviousResponseIDOwners(t *test
 	svc, store = buildSvc(t, repo.accounts)
 	require.NoError(t, store.BindResponseAccount(poolCtx, groupID, responseID, 39002, time.Hour))
 	narrowCtx := WithCompositeCandidatePlatforms(context.Background(), []string{PlatformDeepseek})
-	selection, decision, err = svc.SelectAccountWithScheduler(narrowCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(narrowCtx, svc, groupID, responseID, "", model, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.EqualValues(t, 39001, selection.Account.ID)
@@ -1092,7 +1130,7 @@ func TestOpenAICompositePool_LegacySchedulerPoolPreviousResponseIDOwners(t *test
 	svc, store = buildSvc(t, repo.accounts)
 	require.NoError(t, store.BindResponseAccount(poolCtx, groupID, responseID, 39001, time.Hour))
 	excluded := map[int64]struct{}{39001: {}}
-	selection, decision, err = svc.SelectAccountWithScheduler(poolCtx, &groupID, responseID, "", model, excluded, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(poolCtx, svc, groupID, responseID, "", model, excluded)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.NotEqualValues(t, 39001, selection.Account.ID)
@@ -1106,7 +1144,7 @@ func TestOpenAICompositePool_LegacySchedulerPoolPreviousResponseIDOwners(t *test
 	svc, store = buildSvc(t, repo.accounts)
 	require.NoError(t, store.BindResponseAccount(poolCtx, groupID, responseID, 39001, time.Hour))
 	repo.accounts[0].Schedulable = false
-	selection, decision, err = svc.SelectAccountWithScheduler(poolCtx, &groupID, responseID, "", model, nil, OpenAIUpstreamTransportAny, false)
+	selection, decision, err = selectPoolWithFullInput(poolCtx, svc, groupID, responseID, "", model, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.EqualValues(t, 39002, selection.Account.ID)

@@ -361,6 +361,14 @@ func newPoolPolicyAccountWithMapping(id int64, platform string, priority int, ma
 	}
 }
 
+// Exercise the response ownership guard with an eligible store account.
+// captureUpstream intercepts the request without contacting the provider.
+func newPoolStoreAccount() service.Account {
+	a := newPoolPolicyAccountWithMapping(4211, service.PlatformOpenAI, 1, map[string]any{"gpt-5.1": "gpt-5.1"})
+	a.Credentials["base_url"] = "https://api.openai.com/v1"
+	return a
+}
+
 func postPoolPolicyRequest(t *testing.T, router *gin.Engine, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
@@ -379,26 +387,28 @@ func TestCompositePoolPreviousResponseIDRejectsWithoutPin(t *testing.T) {
 	group := newPoolPolicyGroup(nil)
 	router, openAIGateway := newCompositePoolPolicyTestRouter(t, poolPolicyRouterInput{
 		group:    group,
-		accounts: []service.Account{newPoolPolicyAccount(4211, service.PlatformOpenAI, 1), newPoolPolicyAccount(4212, service.PlatformDeepseek, 2)},
+		accounts: []service.Account{newPoolStoreAccount(), newPoolPolicyAccountWithMapping(4212, service.PlatformDeepseek, 2, map[string]any{"gpt-5.1": "deepseek-chat"})},
 		cache:    cache,
 		upstream: upstream,
 	})
 
 	// 请求 A（无 prevID，带 prompt_cache_key）：建立 sticky 绑定。
 	wA := postPoolPolicyRequest(t, router, "/v1/chat/completions",
-		`{"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}],"prompt_cache_key":"sess-pool-guard","stream":false}`)
+		`{"model":"gpt-5.1","messages":[{"role":"user","content":"hi"}],"prompt_cache_key":"sess-pool-guard","stream":false}`)
 	require.Equal(t, http.StatusOK, wA.Code, wA.Body.String())
 	acquireAfterA := cache.acquireAccountCalls.Load()
+	callsAfterA := len(upstream.capturedSnapshot())
 
 	// 预绑定 response 归属（模拟该 prevID 属于本用户的历史响应）。
 	require.NoError(t, openAIGateway.BindOpenAIHTTPResponseOwner(context.Background(), poolPolicyGroupID, "resp_owned", poolPolicyUserID, 4202))
 
 	// 请求 B（同会话 + prevID）：未命中 pin → 拒绝且不外呼。
 	wB := postPoolPolicyRequest(t, router, "/v1/responses",
-		`{"model":"deepseek-flash","input":"hi","prompt_cache_key":"sess-pool-guard","previous_response_id":"resp_owned","stream":false}`)
+		`{"model":"gpt-5.1","input":"hi","prompt_cache_key":"sess-pool-guard","previous_response_id":"resp_owned","stream":false}`)
 
 	require.Equal(t, http.StatusBadRequest, wB.Code, wB.Body.String())
 	require.Contains(t, wB.Body.String(), "previous_response_id")
+	require.Len(t, upstream.capturedSnapshot(), callsAfterA)
 	require.Equal(t, acquireAfterA, cache.acquireAccountCalls.Load()-1,
 		"request B must pre-acquire the account slot once via the sticky layer")
 	require.Equal(t, acquireAfterA+1, cache.releaseAccountCalls.Load(),
@@ -446,16 +456,18 @@ func TestNonCompositePoolPreviousResponseIDStillForwards(t *testing.T) {
 	group := &service.Group{ID: poolPolicyGroupID, Platform: service.PlatformOpenAI, Status: service.StatusActive}
 	router, openAIGateway := newCompositePoolPolicyTestRouter(t, poolPolicyRouterInput{
 		group:    group,
-		accounts: []service.Account{newPoolPolicyAccount(4211, service.PlatformOpenAI, 1)},
+		accounts: []service.Account{newPoolStoreAccount()},
 		upstream: upstream,
 	})
 	require.NoError(t, openAIGateway.BindOpenAIHTTPResponseOwner(context.Background(), poolPolicyGroupID, "resp_owned", poolPolicyUserID, 4202))
 
 	w := postPoolPolicyRequest(t, router, "/v1/responses",
-		`{"model":"deepseek-flash","input":"hi","previous_response_id":"resp_owned","stream":false}`)
+		`{"model":"gpt-5.1","input":"hi","previous_response_id":"resp_owned","stream":false}`)
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	require.NotEmpty(t, upstream.capturedSnapshot(), "non-pool requests keep the existing prevID forwarding behavior")
+	captured := upstream.capturedSnapshot()
+	require.Len(t, captured, 1)
+	require.Equal(t, "resp_owned", gjson.GetBytes(captured[0].body, "previous_response_id").String())
 }
 
 // 池策略 cap 按 attempt 应用：deepseek 账号首跳失败后 failover 到 openai，

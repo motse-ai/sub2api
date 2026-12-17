@@ -81,3 +81,27 @@ func TestSelectAccountSkipsCompatStoreWhenPreviousResponseCannotMove(t *testing.
 		require.Nil(t, selection)
 	})
 }
+
+func TestPreviousResponseRequiresNativeWSTransportOrStore(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.Enabled = true
+	cfg.Gateway.OpenAIWS.APIKeyEnabled = true
+	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+	svc := &OpenAIGatewayService{cfg: cfg}
+	account := &Account{
+		Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1,
+		Credentials: map[string]any{
+			"base_url":      "https://compat.example/v1",
+			"model_mapping": map[string]any{"gpt-alias": "MiniMax-M3"},
+		},
+		Extra: map[string]any{"openai_apikey_responses_websockets_v2_mode": OpenAIWSIngressModeCtxPool},
+	}
+	const ws = OpenAIUpstreamTransportResponsesWebsocketV2Ingress
+	require.True(t, svc.supportsPreviousResponseTransport(account, "gpt-5.1", false, "resp_1", false, ws))
+	require.False(t, svc.supportsPreviousResponseTransport(account, "gpt-alias", false, "resp_1", false, ws))
+	require.False(t, svc.supportsPreviousResponseTransport(account, "gpt-5.1", false, "resp_1", false, OpenAIUpstreamTransportHTTPSSE))
+	account.Extra["openai_apikey_responses_websockets_v2_mode"] = OpenAIWSIngressModeHTTPBridge
+	require.False(t, svc.supportsPreviousResponseTransport(account, "gpt-5.1", false, "resp_1", false, ws))
+	require.True(t, svc.supportsPreviousResponseTransport(account, "gpt-5.1", false, "resp_1", true, ws))
+}

@@ -1855,7 +1855,11 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	if req.RequestedModel != "" && !openAISchedulingModelSupported(ctx, account, req.RequestedModel, req.RequireCompact) {
 		return false, "model_not_supported"
 	}
-	if !accountSupportsOpenAIPreviousResponseContinuation(account, req.RequestedModel, req.RequireCompact, req.PreviousResponseID, req.PreviousResponseCanMove) {
+	var gateway *OpenAIGatewayService
+	if s != nil {
+		gateway = s.service
+	}
+	if !gateway.supportsPreviousResponseTransport(account, req.RequestedModel, req.RequireCompact, req.PreviousResponseID, req.PreviousResponseCanMove, req.RequiredTransport) {
 		return false, "previous_response_store_unsupported"
 	}
 	if req.GroupID != nil && s != nil && s.service != nil &&
@@ -2477,6 +2481,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 				ExcludedIDs:             excludedIDs,
 				RequirePrivacySet:       s.openAIGroupRequiresPrivacySet(ctx, groupID),
 				PreviousResponseID:      previousResponseID,
+				PreviousResponseCanMove: previousResponseCanMove,
 			}, &decision)
 			if pinErr != nil {
 				return nil, decision, pinErr
@@ -2500,7 +2505,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 					return selection, decision, nil
 				}
 				if accountSupportsOpenAICapabilities(selection.Account, requiredCapability, requiredImageCapability) &&
-					accountSupportsOpenAIPreviousResponseContinuation(selection.Account, requestedModel, requireCompact, previousResponseID, previousResponseCanMove) {
+					s.supportsPreviousResponseTransport(selection.Account, requestedModel, requireCompact, previousResponseID, previousResponseCanMove, requiredTransport) {
 					applyLegacySelectionDecision(&decision, selection)
 					return selection, decision, nil
 				}
@@ -2528,7 +2533,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 			}
 			if s.isOpenAIAccountTransportCompatible(selection.Account, requiredTransport) &&
 				accountSupportsOpenAICapabilities(selection.Account, requiredCapability, requiredImageCapability) &&
-				accountSupportsOpenAIPreviousResponseContinuation(selection.Account, requestedModel, requireCompact, previousResponseID, previousResponseCanMove) {
+				s.supportsPreviousResponseTransport(selection.Account, requestedModel, requireCompact, previousResponseID, previousResponseCanMove, requiredTransport) {
 				applyLegacySelectionDecision(&decision, selection)
 				return selection, decision, nil
 			}
@@ -2605,6 +2610,19 @@ func cloneExcludedAccountIDs(excludedIDs map[int64]struct{}) map[int64]struct{} 
 		cloned[id] = struct{}{}
 	}
 	return cloned
+}
+
+// Native WS v2 keeps continuation state on the owning connection. The
+// ingress handler rejects a sticky miss before forwarding. HTTP bridges still
+// require a store, even when the client connected over WebSocket.
+func (s *OpenAIGatewayService) supportsPreviousResponseTransport(account *Account, model string, compact bool, previousID string, canMove bool, transport OpenAIUpstreamTransport) bool {
+	if accountSupportsOpenAIPreviousResponseContinuation(account, model, compact, previousID, canMove) {
+		return true
+	}
+	return transport == OpenAIUpstreamTransportResponsesWebsocketV2Ingress &&
+		s != nil && account != nil && account.IsOpenAIApiKey() &&
+		s.getOpenAIWSProtocolResolver().Resolve(account).Transport == OpenAIUpstreamTransportResponsesWebsocketV2 &&
+		isOpenAIPreviousResponseStoreModel(resolveOpenAIAccountUpstreamModelForRequest(account, model, compact))
 }
 
 func (s *OpenAIGatewayService) isOpenAIAccountTransportCompatible(account *Account, requiredTransport OpenAIUpstreamTransport) bool {
