@@ -1,0 +1,47 @@
+# Builds the local anthropic image and updates Cloud Run service sub2api.
+# The deploy branch is deploy/v0.2.28. motse/main is still the 0.2.9 line.
+steps:
+  - id: Build
+    name: gcr.io/cloud-builders/docker
+    env:
+      - DOCKER_BUILDKIT=1
+    args:
+      - build
+      - -f
+      - Dockerfile
+      - -t
+      - us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/sub2api:$COMMIT_SHA
+      - -t
+      - us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/sub2api:0.2.28-anthropic
+      - --build-arg
+      - VERSION=0.2.28
+      - --build-arg
+      - COMMIT=$COMMIT_SHA
+      - --build-arg
+      - GOPROXY=https://proxy.golang.org,https://goproxy.cn,direct
+      - --build-arg
+      - GOSUMDB=sum.golang.org
+      - .
+  - id: Push
+    name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - --all-tags
+      - us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/sub2api
+  - id: Deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - services
+      - update
+      - sub2api
+      - --project=$PROJECT_ID
+      - --region=us-central1
+      - --platform=managed
+      - --image=us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/sub2api:$COMMIT_SHA
+      - --quiet
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_8
+timeout: 3600s
