@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestOpenAIStreamGuardPolicy_DefaultZeroValueOff(t *testing.T) {
@@ -102,8 +103,9 @@ func TestResolveOpenAIResponsesAccountMaxOutputTokensCap(t *testing.T) {
 
 	// Account with opt-in cap in Extra -> injects when missing, clamps when higher, leaves alone when lower.
 	acctCapped := &Account{
-		ID:    239,
-		Extra: map[string]any{AccountExtraMaxOutputTokensCapKey: 32768},
+		ID:       239,
+		Platform: PlatformOpenAI,
+		Extra:    map[string]any{AccountExtraMaxOutputTokensCapKey: 32768},
 	}
 	capVal, ok = resolveOpenAIResponsesAccountMaxOutputTokensCap(acctCapped, []byte(`{"model":"gpt-6-luna"}`))
 	require.True(t, ok)
@@ -116,6 +118,53 @@ func TestResolveOpenAIResponsesAccountMaxOutputTokensCap(t *testing.T) {
 	capVal, ok = resolveOpenAIResponsesAccountMaxOutputTokensCap(acctCapped, []byte(`{"model":"gpt-6-luna","max_output_tokens":8192}`))
 	require.False(t, ok)
 	require.Zero(t, capVal)
+
+	// max_tokens alias and numeric string must never be raised above explicit client limit.
+	capVal, ok = resolveOpenAIResponsesAccountMaxOutputTokensCap(acctCapped, []byte(`{"model":"gpt-6-luna","max_tokens":1000}`))
+	require.False(t, ok)
+	require.Zero(t, capVal)
+
+	capVal, ok = resolveOpenAIResponsesAccountMaxOutputTokensCap(acctCapped, []byte(`{"model":"gpt-6-luna","max_output_tokens":"1000"}`))
+	require.False(t, ok)
+	require.Zero(t, capVal)
+
+	capVal, ok = resolveOpenAIResponsesAccountMaxOutputTokensCap(acctCapped, []byte(`{"model":"gpt-6-luna","max_tokens":64000}`))
+	require.True(t, ok)
+	require.Equal(t, int64(32768), capVal)
+
+	// Non-OpenAI platforms (e.g., Anthropic / Gemini) are never touched by OpenAI Responses cap.
+	acctAnthropic := &Account{
+		ID:       240,
+		Platform: PlatformAnthropic,
+		Extra:    map[string]any{AccountExtraMaxOutputTokensCapKey: 32768},
+	}
+	capVal, ok = resolveOpenAIResponsesAccountMaxOutputTokensCap(acctAnthropic, []byte(`{"model":"claude-sonnet"}`))
+	require.False(t, ok)
+	require.Zero(t, capVal)
+}
+
+func TestOpenAIStreamGuard_ConfigRequiresExplicitAllowlistAndBuildsSchemaCompliantFailedSSE(t *testing.T) {
+	// Enabled: true with empty allowlists must stay off to prevent accidental global activation.
+	cfgEmptyAllowlist := &config.Config{
+		Gateway: config.GatewayConfig{
+			OpenAIStreamGuard: config.GatewayOpenAIStreamGuardConfig{
+				Enabled:        true,
+				MaxStreamBytes: 10 * 1024 * 1024,
+			},
+		},
+	}
+	policy := resolveOpenAIStreamGuardPolicy(context.Background(), cfgEmptyAllowlist, nil)
+	require.False(t, policy.RunawayEnabled)
+
+	// Synthesized response.failed SSE must satisfy strict Responses schema (output: [], non-empty resp_* id, error.type).
+	sse := buildOpenAIRunawayResponseFailedSSE("", "gpt-6.1-sol", 0, &openAIStreamRunawayTrip{Reason: "max_stream_bytes"})
+	require.True(t, strings.HasPrefix(sse, "event: response.failed\ndata: "))
+	dataPart := strings.TrimSpace(strings.TrimPrefix(sse, "event: response.failed\ndata: "))
+	require.True(t, strings.HasPrefix(gjson.Get(dataPart, "response.id").String(), "resp_"))
+	require.True(t, gjson.Get(dataPart, "response.output").IsArray())
+	require.Equal(t, "failed", gjson.Get(dataPart, "response.status").String())
+	require.Equal(t, "server_error", gjson.Get(dataPart, "response.error.type").String())
+	require.Equal(t, OpenAIStreamRunawayErrorCode, gjson.Get(dataPart, "response.error.code").String())
 }
 
 func TestOpenAIStreamRunawayGuard_DetectsLimitsAndRepetitionWithoutFalsePositives(t *testing.T) {
@@ -227,10 +276,10 @@ func TestHandleStreamingResponse_BoundedPostDisconnectDrainClosesUpstream(t *tes
 	c.Request = req
 
 	var sse bytes.Buffer
-	sse.WriteString("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"delta\":\"hello\"}\n\n")
+	_, _ = sse.WriteString("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"delta\":\"hello\"}\n\n")
 	// Add > 8KB of additional streaming deltas after client disconnects.
 	for i := 0; i < 60; i++ {
-		sse.WriteString("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"delta\":\"" + strings.Repeat("x", 200) + "\"}\n\n")
+		_, _ = sse.WriteString("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"delta\":\"" + strings.Repeat("x", 200) + "\"}\n\n")
 	}
 	body := &trackingCloseReader{Reader: bytes.NewReader(sse.Bytes())}
 	resp := &http.Response{
@@ -244,6 +293,7 @@ func TestHandleStreamingResponse_BoundedPostDisconnectDrainClosesUpstream(t *tes
 	_, err := svc.handleStreamingResponseWithReasoning(ctx, resp, c, &Account{ID: 239, Platform: PlatformOpenAI}, time.Now(), "gpt-6.1-sol", "gpt-6-luna", "")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "post-disconnect drain aborted")
+	require.True(t, IsOpenAIStreamGuardAccountNeutralError(err))
 	require.True(t, body.closed.Load(), "expected upstream resp.Body to be closed once post-disconnect drain cap was exceeded")
 }
 
@@ -256,10 +306,10 @@ func TestHandleStreamingResponse_RunawayGuardEmitsResponseFailedAndClosesUpstrea
 	c.Request = req
 
 	var sse bytes.Buffer
-	sse.WriteString("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_test_1\",\"model\":\"gpt-6.1-sol\"}}\n\n")
+	_, _ = sse.WriteString("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_test_1\",\"model\":\"gpt-6.1-sol\"}}\n\n")
 	unit := "infinite looping phrase about 3d printer lubricant; "
 	for i := 0; i < 80; i++ {
-		sse.WriteString("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"delta\":\"" + unit + "\"}\n\n")
+		_, _ = sse.WriteString("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"delta\":\"" + unit + "\"}\n\n")
 	}
 	body := &trackingCloseReader{Reader: bytes.NewReader(sse.Bytes())}
 	resp := &http.Response{
@@ -273,7 +323,9 @@ func TestHandleStreamingResponse_RunawayGuardEmitsResponseFailedAndClosesUpstrea
 	_, err := svc.handleStreamingResponseWithReasoning(ctx, resp, c, &Account{ID: 239, Platform: PlatformOpenAI}, time.Now(), "gpt-6.1-sol", "gpt-6-luna", "")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "upstream stream runaway aborted (repetition_loop)")
+	require.False(t, IsOpenAIStreamGuardAccountNeutralError(err))
 	require.True(t, body.closed.Load(), "expected upstream resp.Body to be closed on runaway abort")
 	require.Contains(t, rec.Body.String(), "event: response.failed")
 	require.Contains(t, rec.Body.String(), OpenAIStreamRunawayErrorCode)
+	require.Contains(t, rec.Body.String(), `"output":[]`)
 }

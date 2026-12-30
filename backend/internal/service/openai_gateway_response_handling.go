@@ -620,7 +620,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				markClientDisconnected("")
 			}
 		}
-		streamEarlyErr = fmt.Errorf("upstream stream runaway aborted (%s): bytes=%d elapsed=%s", trip.Reason, trip.TotalBytes, trip.Elapsed.Round(time.Millisecond))
+		accountNeutral := trip.Reason != "repetition_loop" && streamGuardPolicy.HasClientCustomLimits
+		streamEarlyErr = &openAIStreamGuardAbortError{
+			msg:            fmt.Sprintf("upstream stream runaway aborted (%s): bytes=%d elapsed=%s", trip.Reason, trip.TotalBytes, trip.Elapsed.Round(time.Millisecond)),
+			accountNeutral: accountNeutral,
+		}
 	}
 	abortOnBoundedPostDisconnectDrain := func(reason string) {
 		if streamEarlyErr != nil {
@@ -637,7 +641,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			accountID, originalModel, reason, postDisconnectDrainedBytes, elapsed.Milliseconds(),
 		)
 		_ = resp.Body.Close()
-		streamEarlyErr = fmt.Errorf("client disconnected; post-disconnect drain aborted (%s)", reason)
+		streamEarlyErr = &openAIStreamGuardAbortError{
+			msg:            fmt.Sprintf("client disconnected; post-disconnect drain aborted (%s)", reason),
+			accountNeutral: true,
+		}
 	}
 	processSSELine := func(line string, queueDrained bool) {
 		if streamEarlyErr != nil {

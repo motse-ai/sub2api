@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -20,28 +21,27 @@ import (
 // Clients that do not send these headers and are not matched by GatewayConfig.OpenAIStreamGuard
 // retain 100% legacy behavior. These headers are never forwarded upstream.
 const (
-	HeaderSub2APIStreamGuard                = "X-Sub2API-Stream-Guard"
-	HeaderSub2APIStreamMaxBytes             = "X-Sub2API-Stream-Max-Bytes"
-	HeaderSub2APIStreamMaxSeconds           = "X-Sub2API-Stream-Max-Seconds"
-	HeaderSub2APIStreamMaxItemBytes         = "X-Sub2API-Stream-Max-Item-Bytes"
-	HeaderSub2APIStreamMaxItemSeconds       = "X-Sub2API-Stream-Max-Item-Seconds"
-	HeaderSub2APIDisconnectDrainMaxSeconds  = "X-Sub2API-Disconnect-Drain-Max-Seconds"
-	HeaderSub2APIDisconnectDrainMaxBytes    = "X-Sub2API-Disconnect-Drain-Max-Bytes"
-	HeaderSub2APINoStickyFallback           = "X-Sub2API-No-Sticky-Fallback"
-	AccountExtraMaxOutputTokensCapKey       = "max_output_tokens_cap"
-	AccountExtraDisableStickyBindingKey     = "disable_sticky_binding"
-	AccountExtraIsFallbackKey               = "is_fallback"
-	AccountExtraStickyTTLSecondsKey         = "sticky_ttl_seconds"
-	OpenAIStreamRunawayErrorCode            = "upstream_stream_runaway"
+	HeaderSub2APIStreamGuard               = "X-Sub2API-Stream-Guard"
+	HeaderSub2APIStreamMaxBytes            = "X-Sub2API-Stream-Max-Bytes"
+	HeaderSub2APIStreamMaxSeconds          = "X-Sub2API-Stream-Max-Seconds"
+	HeaderSub2APIStreamMaxItemBytes        = "X-Sub2API-Stream-Max-Item-Bytes"
+	HeaderSub2APIStreamMaxItemSeconds      = "X-Sub2API-Stream-Max-Item-Seconds"
+	HeaderSub2APIDisconnectDrainMaxSeconds = "X-Sub2API-Disconnect-Drain-Max-Seconds"
+	HeaderSub2APIDisconnectDrainMaxBytes   = "X-Sub2API-Disconnect-Drain-Max-Bytes"
+	HeaderSub2APINoStickyFallback          = "X-Sub2API-No-Sticky-Fallback"
+	AccountExtraMaxOutputTokensCapKey      = "max_output_tokens_cap"
+	AccountExtraDisableStickyBindingKey    = "disable_sticky_binding"
+	AccountExtraIsFallbackKey              = "is_fallback"
+	OpenAIStreamRunawayErrorCode           = "upstream_stream_runaway"
 )
 
 const (
-	defaultOptInStreamMaxBytes            int64 = 10 * 1024 * 1024
-	defaultOptInStreamMaxDuration               = 420 * time.Second
-	defaultOptInSingleItemMaxBytes        int64 = 3 * 1024 * 1024
-	defaultOptInSingleItemMaxDuration           = 240 * time.Second
-	defaultOptInPostDisconnectDrainTime         = 15 * time.Second
-	defaultOptInPostDisconnectDrainBytes  int64 = 256 * 1024
+	defaultOptInStreamMaxBytes           int64 = 10 * 1024 * 1024
+	defaultOptInStreamMaxDuration              = 420 * time.Second
+	defaultOptInSingleItemMaxBytes       int64 = 3 * 1024 * 1024
+	defaultOptInSingleItemMaxDuration          = 240 * time.Second
+	defaultOptInPostDisconnectDrainTime        = 15 * time.Second
+	defaultOptInPostDisconnectDrainBytes int64 = 256 * 1024
 
 	minOptInStreamMaxBytes       int64 = 256 * 1024
 	maxOptInStreamMaxBytes       int64 = 64 * 1024 * 1024
@@ -73,9 +73,9 @@ type openAIStreamGuardRequestState struct {
 	sessionHash string
 	headers     http.Header
 
-	mu                    sync.Mutex
-	skipStickyAccountIDs  map[int64]struct{}
-	stickyEvicted         bool
+	mu                   sync.Mutex
+	skipStickyAccountIDs map[int64]struct{}
+	stickyEvicted        bool
 }
 
 // WithOpenAIStreamGuardContext attaches request metadata used by opt-in
@@ -101,6 +101,58 @@ func WithOpenAIStreamGuardContext(
 		headers:     hdrs,
 	}
 	return context.WithValue(ctx, openAIStreamGuardContextKey{}, state)
+}
+
+// UpdateOpenAIStreamGuardSessionHash updates the effective sticky session hash
+// stored in the request guard state (for example after pool mode derives a
+// session hash from the selected account).
+func UpdateOpenAIStreamGuardSessionHash(ctx context.Context, sessionHash string) {
+	state := getOpenAIStreamGuardState(ctx)
+	if state == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(sessionHash)
+	if trimmed == "" {
+		return
+	}
+	state.mu.Lock()
+	state.sessionHash = trimmed
+	state.mu.Unlock()
+}
+
+func (s *openAIStreamGuardRequestState) getSessionHash() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessionHash
+}
+
+// openAIStreamGuardAbortError marks stream aborts triggered by the opt-in guard
+// or bounded post-disconnect drain so the gateway handler can avoid penalizing
+// healthy upstream accounts for client-driven aborts.
+type openAIStreamGuardAbortError struct {
+	msg            string
+	accountNeutral bool
+}
+
+func (e *openAIStreamGuardAbortError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.msg
+}
+
+// IsOpenAIStreamGuardAccountNeutralError reports whether err is a client-driven
+// stream guard / post-disconnect drain abort that should not count against
+// upstream account health or scheduling scores.
+func IsOpenAIStreamGuardAccountNeutralError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var guardErr *openAIStreamGuardAbortError
+	return errors.As(err, &guardErr) && guardErr.accountNeutral
 }
 
 func getOpenAIStreamGuardState(ctx context.Context) *openAIStreamGuardRequestState {
@@ -186,6 +238,11 @@ func openAIStreamGuardConfigMatchesScope(cfg config.GatewayOpenAIStreamGuardConf
 	if !cfg.Enabled {
 		return false
 	}
+	// Require at least one explicit allowlist so enabling config can never
+	// accidentally affect all tenants on a shared sub2api deployment.
+	if len(cfg.AllowedAPIKeyIDs) == 0 && len(cfg.AllowedGroupIDs) == 0 {
+		return false
+	}
 	if len(cfg.AllowedAPIKeyIDs) > 0 {
 		matched := false
 		for _, id := range cfg.AllowedAPIKeyIDs {
@@ -227,6 +284,7 @@ type openAIResolvedStreamGuardPolicy struct {
 	PostDisconnectDrainTime   time.Duration
 	PostDisconnectDrainBytes  int64
 	SkipFallbackSticky        bool
+	HasClientCustomLimits     bool
 }
 
 func resolveOpenAIStreamGuardPolicy(ctx context.Context, cfg *config.Config, c *gin.Context) openAIResolvedStreamGuardPolicy {
@@ -308,18 +366,22 @@ func resolveOpenAIStreamGuardPolicy(ctx context.Context, cfg *config.Config, c *
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIStreamMaxBytes, minOptInStreamMaxBytes, maxOptInStreamMaxBytes); ok {
 		out.RunawayEnabled = true
 		out.MaxStreamBytes = v
+		out.HasClientCustomLimits = true
 	}
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIStreamMaxSeconds, minOptInStreamMaxSeconds, maxOptInStreamMaxSeconds); ok {
 		out.RunawayEnabled = true
 		out.MaxStreamDuration = time.Duration(v) * time.Second
+		out.HasClientCustomLimits = true
 	}
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIStreamMaxItemBytes, minOptInSingleItemMaxBytes, maxOptInSingleItemMaxBytes); ok {
 		out.RunawayEnabled = true
 		out.MaxSingleItemBytes = v
+		out.HasClientCustomLimits = true
 	}
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIStreamMaxItemSeconds, minOptInSingleItemMaxSeconds, maxOptInSingleItemMaxSeconds); ok {
 		out.RunawayEnabled = true
 		out.MaxSingleItemDuration = time.Duration(v) * time.Second
+		out.HasClientCustomLimits = true
 	}
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIDisconnectDrainMaxSeconds, minOptInDrainSeconds, maxOptInDrainSeconds); ok {
 		out.PostDisconnectDrainActive = true
@@ -397,16 +459,41 @@ func accountExtraBool(account *Account, key string) bool {
 	return false
 }
 
+func parsePositiveTokenLimitResult(res gjson.Result) (int64, bool) {
+	if !res.Exists() || res.Type == gjson.Null {
+		return 0, false
+	}
+	switch res.Type {
+	case gjson.Number:
+		if v := res.Int(); v > 0 {
+			return v, true
+		}
+	case gjson.String:
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(res.String()), 10, 64); err == nil && parsed > 0 {
+			return parsed, true
+		}
+	}
+	return 0, false
+}
+
 // resolveOpenAIResponsesAccountMaxOutputTokensCap returns an optional per-account
 // max_output_tokens cap configured in account.Extra["max_output_tokens_cap"].
-// When unset (the default for all accounts), it returns (0, false) with zero effect.
+// Scoped to PlatformOpenAI so it never re-injects max_output_tokens onto Anthropic
+// or Gemini upstreams, and respects both max_output_tokens and max_tokens aliases
+// (never raising a smaller explicit client limit).
 func resolveOpenAIResponsesAccountMaxOutputTokensCap(account *Account, body []byte) (int64, bool) {
+	if account == nil || account.Platform != PlatformOpenAI {
+		return 0, false
+	}
 	capVal, ok := accountExtraPositiveInt64(account, AccountExtraMaxOutputTokensCapKey)
 	if !ok {
 		return 0, false
 	}
-	existing := gjson.GetBytes(body, "max_output_tokens")
-	if !existing.Exists() || existing.Int() <= 0 || existing.Int() > capVal {
+	effectiveLimit, hasEffective := parsePositiveTokenLimitResult(gjson.GetBytes(body, "max_output_tokens"))
+	if !hasEffective {
+		effectiveLimit, hasEffective = parsePositiveTokenLimitResult(gjson.GetBytes(body, "max_tokens"))
+	}
+	if !hasEffective || effectiveLimit > capVal {
 		return capVal, true
 	}
 	return 0, false
@@ -414,14 +501,6 @@ func resolveOpenAIResponsesAccountMaxOutputTokensCap(account *Account, body []by
 
 func accountDisablesStickyBinding(account *Account) bool {
 	return accountExtraBool(account, AccountExtraDisableStickyBindingKey)
-}
-
-func accountStickyTTLOverride(account *Account) (time.Duration, bool) {
-	sec, ok := accountExtraPositiveInt64(account, AccountExtraStickyTTLSecondsKey)
-	if !ok {
-		return 0, false
-	}
-	return time.Duration(sec) * time.Second, true
 }
 
 func accountIsMarkedFallback(account *Account, minCandidatePriority int, hasMinPriority bool) bool {
@@ -442,15 +521,24 @@ func (s *OpenAIGatewayService) shouldSkipStickyBindingForAccount(
 	account *Account,
 	accountID int64,
 ) bool {
-	if accountDisablesStickyBinding(account) {
-		return true
-	}
 	state := getOpenAIStreamGuardState(ctx)
 	if state != nil && state.isStickySkippedForAccount(accountID) {
 		return true
 	}
+	if account == nil && s != nil && accountID > 0 && (s.schedulerSnapshot != nil || s.accountRepo != nil) {
+		if resolved, err := s.getSchedulableAccount(ctx, accountID); err == nil && resolved != nil {
+			account = resolved
+		}
+	}
+	if accountDisablesStickyBinding(account) {
+		return true
+	}
 	if account != nil && accountExtraBool(account, AccountExtraIsFallbackKey) {
-		policy := resolveOpenAIStreamGuardPolicy(ctx, s.cfg, nil)
+		var cfg *config.Config
+		if s != nil {
+			cfg = s.cfg
+		}
+		policy := resolveOpenAIStreamGuardPolicy(ctx, cfg, nil)
 		if policy.SkipFallbackSticky {
 			return true
 		}
@@ -463,10 +551,8 @@ func (s *OpenAIGatewayService) evictStickySessionOnRunaway(ctx context.Context, 
 		return
 	}
 	state := getOpenAIStreamGuardState(ctx)
-	if state == nil || state.sessionHash == "" {
-		return
-	}
-	if !state.markStickyEvicted() {
+	sessionHash := state.getSessionHash()
+	if state == nil || sessionHash == "" {
 		return
 	}
 	groupID := state.groupID
@@ -475,7 +561,18 @@ func (s *OpenAIGatewayService) evictStickySessionOnRunaway(ctx context.Context, 
 			groupID = &gid
 		}
 	}
-	_ = s.deleteStickySessionAccountID(ctx, groupID, state.sessionHash)
+	// Only evict the sticky binding if it actually points to the runaway account,
+	// so a failover attempt onto account B never deletes a healthy binding to A.
+	if accountID > 0 {
+		boundID, err := s.getStickySessionAccountID(ctx, groupID, sessionHash)
+		if err != nil || boundID != accountID {
+			return
+		}
+	}
+	if !state.markStickyEvicted() {
+		return
+	}
+	_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 }
 
 type openAIStreamRunawayTrip struct {
@@ -495,9 +592,9 @@ type openAIStreamRunawayGuard struct {
 	activeItemStartedAt time.Time
 	activeItemBytes     int64
 
-	deltaTail            []byte
-	bytesSinceLastCheck  int
-	tripped              *openAIStreamRunawayTrip
+	deltaTail           []byte
+	bytesSinceLastCheck int
+	tripped             *openAIStreamRunawayTrip
 }
 
 func newOpenAIStreamRunawayGuard(policy openAIResolvedStreamGuardPolicy, startedAt time.Time) *openAIStreamRunawayGuard {
@@ -511,13 +608,6 @@ func newOpenAIStreamRunawayGuard(policy openAIResolvedStreamGuardPolicy, started
 		policy:    policy,
 		startedAt: startedAt,
 	}
-}
-
-func (g *openAIStreamRunawayGuard) Tripped() *openAIStreamRunawayTrip {
-	if g == nil {
-		return nil
-	}
-	return g.tripped
 }
 
 func (g *openAIStreamRunawayGuard) ObserveLine(line string, now time.Time) *openAIStreamRunawayTrip {
@@ -712,23 +802,12 @@ func buildOpenAIRunawayResponseFailedSSE(responseID, model string, createdAt int
 		reason = trip.Reason
 	}
 	msg := fmt.Sprintf("Upstream stream aborted by safety guardrail (%s)", reason)
-	errJSON, _ := json.Marshal(map[string]any{
-		"code":    OpenAIStreamRunawayErrorCode,
-		"message": msg,
+	source, _ := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"type":    "server_error",
+			"code":    OpenAIStreamRunawayErrorCode,
+			"message": msg,
+		},
 	})
-	respObj := map[string]any{
-		"id":         responseID,
-		"object":     "response",
-		"created_at": createdAt,
-		"model":      model,
-		"status":     "failed",
-		"error":      json.RawMessage(errJSON),
-	}
-	eventObj := map[string]any{
-		"type":            "response.failed",
-		"sequence_number": 0,
-		"response":        respObj,
-	}
-	encoded, _ := json.Marshal(eventObj)
-	return "event: response.failed\ndata: " + string(encoded) + "\n\n"
+	return buildOpenAIResponseFailedSSE(responseID, model, createdAt, source, msg)
 }

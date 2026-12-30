@@ -543,7 +543,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			// 链完成，错误信封已是 OpenAI Responses 风格，不再二次包装。
 			// promptCacheKey 由链内从 body 派生（与 OpenAI handler Responses 路径一致）。
 			setOpenAIClientTransportHTTP(c)
-			openAIResult, delegateErr := h.openAIGatewayService.Forward(attemptCtx, c, account, forwardBody)
+			delegatedCtx := service.WithOpenAIStreamGuardContext(attemptCtx, c, apiKey.ID, apiKey.GroupID, sessionHash)
+			openAIResult, delegateErr := h.openAIGatewayService.Forward(delegatedCtx, c, account, forwardBody)
 			delegated = true
 			delegatedResult = openAIResult
 			result = adaptOpenAIForwardResultToForwardResult(openAIResult)
