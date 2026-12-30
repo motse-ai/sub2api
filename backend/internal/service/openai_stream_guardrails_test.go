@@ -61,14 +61,14 @@ func TestOpenAIStreamGuardPolicy_ScopeAllowlistIsolation(t *testing.T) {
 	require.False(t, pOtherGroup.RunawayEnabled)
 	require.False(t, pOtherGroup.PostDisconnectDrainActive)
 
-	// Matching API key + group activates configured guardrails; unconfigured drain dimension stays 0 (unlimited).
+	// Matching API key + group activates configured guardrails; unconfigured drain dimension fills default 256 KiB.
 	ctxMatch := WithOpenAIStreamGuardContext(context.Background(), nil, 73, &groupAllowed, "sess-1")
 	pMatch := resolveOpenAIStreamGuardPolicy(ctxMatch, cfg, nil)
 	require.True(t, pMatch.RunawayEnabled)
 	require.Equal(t, int64(8*1024*1024), pMatch.MaxStreamBytes)
 	require.True(t, pMatch.PostDisconnectDrainActive)
 	require.Equal(t, 15*time.Second, pMatch.PostDisconnectDrainTime)
-	require.Zero(t, pMatch.PostDisconnectDrainBytes)
+	require.Equal(t, defaultOptInPostDisconnectDrainBytes, pMatch.PostDisconnectDrainBytes)
 	require.True(t, pMatch.SkipFallbackSticky)
 }
 

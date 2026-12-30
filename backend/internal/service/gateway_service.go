@@ -1165,6 +1165,9 @@ func (s *GatewayService) BindStickySession(ctx context.Context, groupID *int64, 
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
 		return nil
 	}
+	if s.shouldSkipStickyBindingForAccountID(ctx, accountID) {
+		return nil
+	}
 	return s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, stickySessionTTL)
 }
 
@@ -1176,6 +1179,9 @@ func (s *GatewayService) BindStickySession(ctx context.Context, groupID *int64, 
 // compare capability fall back to the unconditional write.
 func (s *GatewayService) BindStickySessionUnlessRebound(ctx context.Context, groupID *int64, sessionHash string, accountID int64, replaceableAccountIDs []int64) error {
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
+		return nil
+	}
+	if s.shouldSkipStickyBindingForAccountID(ctx, accountID) {
 		return nil
 	}
 	if cache, ok := s.cache.(GatewayStickySessionCompareCache); ok {
@@ -1278,6 +1284,9 @@ func (s *GatewayService) RefreshStickySessionIfBound(ctx context.Context, groupI
 // ineligible sticky account remains bound.
 func (s *GatewayService) BindStickySessionAfterProfitAdmissionStatus(ctx context.Context, groupID *int64, sessionHash string, accountID int64) (bool, error) {
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
+		return false, nil
+	}
+	if s.shouldSkipStickyBindingForAccountID(ctx, accountID) {
 		return false, nil
 	}
 	if !gatewayProfitControlGateActive(ctx) {

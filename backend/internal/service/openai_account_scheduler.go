@@ -1210,18 +1210,6 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 	budget *openAISelectionProbeBudget,
 ) (*AccountSelectionResult, bool, error) {
 	compactBlocked := false
-	minPriority := 0
-	hasMinPriority := false
-	for i := range selectionOrder {
-		if selectionOrder[i].account == nil {
-			continue
-		}
-		p := openAIAccountSchedulingPriority(selectionOrder[i].account)
-		if !hasMinPriority || p < minPriority {
-			minPriority = p
-			hasMinPriority = true
-		}
-	}
 	release := func(result *AcquireResult) {
 		if result != nil && result.ReleaseFunc != nil {
 			result.ReleaseFunc()
@@ -1283,7 +1271,7 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 		}
 		preserveSticky := s.shouldPreserveWeightedSticky(ctx, req, fresh.ID)
 		skipSticky := accountDisablesStickyBinding(fresh)
-		if !skipSticky && accountIsMarkedFallback(fresh, minPriority, hasMinPriority) {
+		if !skipSticky && accountIsMarkedFallback(fresh) {
 			if policy := resolveOpenAIStreamGuardPolicy(ctx, s.service.cfg, nil); policy.SkipFallbackSticky {
 				skipSticky = true
 			}

@@ -589,7 +589,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		}
 	}
 	abortOnRunawayTrip := func(trip *openAIStreamRunawayTrip) {
-		if trip == nil || streamEarlyErr != nil {
+		if trip == nil || streamEarlyErr != nil || sawTerminalEvent {
 			return
 		}
 		accountID := int64(0)

@@ -36,10 +36,12 @@ const (
 )
 
 const (
-	defaultOptInStreamMaxBytes        int64 = 10 * 1024 * 1024
-	defaultOptInStreamMaxDuration           = 420 * time.Second
-	defaultOptInSingleItemMaxBytes    int64 = 3 * 1024 * 1024
-	defaultOptInSingleItemMaxDuration       = 240 * time.Second
+	defaultOptInStreamMaxBytes           int64 = 10 * 1024 * 1024
+	defaultOptInStreamMaxDuration              = 420 * time.Second
+	defaultOptInSingleItemMaxBytes       int64 = 3 * 1024 * 1024
+	defaultOptInSingleItemMaxDuration          = 240 * time.Second
+	defaultOptInPostDisconnectDrainTime        = 15 * time.Second
+	defaultOptInPostDisconnectDrainBytes int64 = 256 * 1024
 
 	minOptInStreamMaxBytes       int64 = 256 * 1024
 	maxOptInStreamMaxBytes       int64 = 64 * 1024 * 1024
@@ -407,6 +409,14 @@ func resolveOpenAIStreamGuardPolicy(ctx context.Context, cfg *config.Config, c *
 		out.PostDisconnectDrainActive = true
 		out.PostDisconnectDrainBytes = v
 	}
+	if out.PostDisconnectDrainActive {
+		if out.PostDisconnectDrainTime <= 0 {
+			out.PostDisconnectDrainTime = defaultOptInPostDisconnectDrainTime
+		}
+		if out.PostDisconnectDrainBytes <= 0 {
+			out.PostDisconnectDrainBytes = defaultOptInPostDisconnectDrainBytes
+		}
+	}
 	if parseOptInBoolHeader(headers, HeaderSub2APINoStickyFallback) {
 		out.SkipFallbackSticky = true
 	}
@@ -511,17 +521,11 @@ func accountDisablesStickyBinding(account *Account) bool {
 	return accountExtraBool(account, AccountExtraDisableStickyBindingKey)
 }
 
-func accountIsMarkedFallback(account *Account, minCandidatePriority int, hasMinPriority bool) bool {
+func accountIsMarkedFallback(account *Account) bool {
 	if account == nil {
 		return false
 	}
-	if accountExtraBool(account, AccountExtraIsFallbackKey) {
-		return true
-	}
-	if hasMinPriority && openAIAccountSchedulingPriority(account) > minCandidatePriority {
-		return true
-	}
-	return false
+	return accountExtraBool(account, AccountExtraIsFallbackKey)
 }
 
 // ShouldSkipStickyBinding reports whether sticky session binding should be skipped
@@ -534,17 +538,21 @@ func (s *OpenAIGatewayService) ShouldSkipStickyBinding(ctx context.Context, acco
 }
 
 func (s *OpenAIGatewayService) shouldClearSuppressedStickyAccount(ctx context.Context, account *Account) bool {
+	var cfg *config.Config
+	if s != nil {
+		cfg = s.cfg
+	}
+	return shouldClearSuppressedStickyAccountWithConfig(ctx, cfg, account)
+}
+
+func shouldClearSuppressedStickyAccountWithConfig(ctx context.Context, cfg *config.Config, account *Account) bool {
 	if account == nil {
 		return false
 	}
 	if accountDisablesStickyBinding(account) {
 		return true
 	}
-	if accountExtraBool(account, AccountExtraIsFallbackKey) {
-		var cfg *config.Config
-		if s != nil {
-			cfg = s.cfg
-		}
+	if accountIsMarkedFallback(account) {
 		if resolveOpenAIStreamGuardPolicy(ctx, cfg, nil).SkipFallbackSticky {
 			return true
 		}
@@ -557,31 +565,70 @@ func (s *OpenAIGatewayService) shouldSkipStickyBindingForAccount(
 	account *Account,
 	accountID int64,
 ) bool {
+	if accountDisablesStickyBinding(account) {
+		return true
+	}
 	state := getOpenAIStreamGuardState(ctx)
 	if state != nil && state.isStickySkippedForAccount(accountID) {
 		return true
 	}
-	// Only resolve nil account lazily when an opt-in stream guard context is present,
-	// avoiding any extra snapshot/DB lookup on the sticky bind hot path for other tenants.
-	if account == nil && state != nil && s != nil && accountID > 0 && (s.schedulerSnapshot != nil || s.accountRepo != nil) {
+	var cfg *config.Config
+	if s != nil {
+		cfg = s.cfg
+	}
+	policy := resolveOpenAIStreamGuardPolicy(ctx, cfg, nil)
+	if !policy.SkipFallbackSticky {
+		// Strictly opt-in: zero Redis/DB lookups on the sticky bind hot path for other tenants.
+		return false
+	}
+	if account == nil && s != nil && accountID > 0 && (s.schedulerSnapshot != nil || s.accountRepo != nil) {
 		if resolved, err := s.getSchedulableAccount(ctx, accountID); err == nil && resolved != nil {
 			account = resolved
 		}
 	}
-	if accountDisablesStickyBinding(account) {
+	return accountDisablesStickyBinding(account) || accountIsMarkedFallback(account)
+}
+
+func (s *GatewayService) shouldClearSuppressedStickyAccount(ctx context.Context, account *Account) bool {
+	var cfg *config.Config
+	if s != nil {
+		cfg = s.cfg
+	}
+	return shouldClearSuppressedStickyAccountWithConfig(ctx, cfg, account)
+}
+
+func (s *GatewayService) shouldSkipStickyBindingForAccountID(ctx context.Context, accountID int64) bool {
+	if accountID <= 0 {
+		return false
+	}
+	state := getOpenAIStreamGuardState(ctx)
+	if state != nil && state.isStickySkippedForAccount(accountID) {
 		return true
 	}
-	if account != nil && accountExtraBool(account, AccountExtraIsFallbackKey) {
-		var cfg *config.Config
-		if s != nil {
-			cfg = s.cfg
-		}
-		policy := resolveOpenAIStreamGuardPolicy(ctx, cfg, nil)
-		if policy.SkipFallbackSticky {
-			return true
+	var cfg *config.Config
+	if s != nil {
+		cfg = s.cfg
+	}
+	policy := resolveOpenAIStreamGuardPolicy(ctx, cfg, nil)
+	if !policy.SkipFallbackSticky {
+		// Strictly opt-in: zero Redis/DB lookups for tenants that did not opt in.
+		return false
+	}
+	if s == nil {
+		return false
+	}
+	var account *Account
+	if s.schedulerSnapshot != nil {
+		if resolved, err := s.schedulerSnapshot.GetAccount(ctx, accountID); err == nil && resolved != nil {
+			account = resolved
 		}
 	}
-	return false
+	if account == nil && s.accountRepo != nil {
+		if resolved, err := s.accountRepo.GetByID(ctx, accountID); err == nil && resolved != nil {
+			account = resolved
+		}
+	}
+	return accountDisablesStickyBinding(account) || accountIsMarkedFallback(account)
 }
 
 func (s *OpenAIGatewayService) evictStickySessionOnRunaway(ctx context.Context, c *gin.Context, accountID int64) {

@@ -543,9 +543,9 @@ gateway:
     max_single_item_bytes: 0                 # 例如 3145728 (3 MiB)；0 表示不限制
     max_single_item_duration_seconds: 0      # 例如 240；0 表示不限制
     repetition_detection_enabled: false
-    post_disconnect_drain_timeout_seconds: 0 # 例如 15；0 表示不按时间截断（与 max_bytes 同为 0 时沿用旧版无界 drain）
-    post_disconnect_drain_max_bytes: 0       # 例如 262144 (256 KiB)；0 表示不按字节截断
-    skip_fallback_account_sticky: false      # true 时兜底账号不写入长期 sticky_session
+    post_disconnect_drain_timeout_seconds: 0 # 例如 15；与 max_bytes 均为 0 时沿用旧版无界 drain；任一 >0 时激活有界 drain，未指定维度默认补齐为 15s / 256 KiB
+    post_disconnect_drain_max_bytes: 0       # 例如 262144 (256 KiB)；与 timeout 均为 0 时关闭；任一 >0 时未指定维度默认补齐为 15s / 256 KiB
+    skip_fallback_account_sticky: false      # true 时显式标记 is_fallback=true 的兜底账号不写入长期 sticky_session
   # Grok free-tier local soft gate (scheduler filter only; admin QueryQuota/import probe bypasses it).
   # Enabled by default because free detection requires an explicit subscription_tier/plan_type of "free".
   # Stats/query failures fail open so DB issues do not block all Grok traffic.
