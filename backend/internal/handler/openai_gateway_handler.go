@@ -740,6 +740,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	c.Request = c.Request.WithContext(service.WithOpenAIGuardianParentAffinity(
 		c.Request.Context(), c, sessionHashBody, reqModel,
 	))
+	c.Request = c.Request.WithContext(service.WithOpenAIStreamGuardContext(
+		c.Request.Context(), c, apiKey.ID, apiKey.GroupID, sessionHash,
+	))
 	requireCompact := legacyCompact
 
 	maxAccountSwitches := h.maxAccountSwitches
@@ -1009,7 +1012,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		if filteredSource == "" {
 			sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
+			service.UpdateOpenAIStreamGuardSessionHash(c.Request.Context(), sessionHash)
 		}
+		service.MarkOpenAIStreamGuardSelectedAccount(c.Request.Context(), h.cfg, account)
 		reqLog.Debug("openai.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
@@ -1413,7 +1418,7 @@ func shouldSkipOpenAIAccountFailureReport(c *gin.Context, err error) bool {
 	if err == nil {
 		return false
 	}
-	if service.IsOpsRequestScopedError(c) || service.HasOpsClientBusinessLimited(c) || openaivideo.IsAccountNeutralError(err) || service.IsReasoningEffortPolicyDenied(err) {
+	if service.IsOpsRequestScopedError(c) || service.HasOpsClientBusinessLimited(c) || openaivideo.IsAccountNeutralError(err) || service.IsReasoningEffortPolicyDenied(err) || service.IsOpenAIStreamGuardAccountNeutralError(err) {
 		return true
 	}
 	var fastBlocked *service.OpenAIFastBlockedError

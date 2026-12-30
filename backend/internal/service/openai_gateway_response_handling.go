@@ -250,7 +250,52 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	// 注意：OpenAI `/v1/responses` streaming 事件必须符合 OpenAI Responses schema；
 	// 否则下游 SDK（例如 OpenCode）会因为类型校验失败而报错。
 	errorEventSent := false
-	clientDisconnected := false // 客户端断开后继续 drain 上游以收集 usage
+	clientDisconnected := false // 客户端断开后继续 drain 上游以收集 usage（若开启 opt-in 有界 drain 则受时长/字节上限约束）
+	streamGuardPolicy := resolveOpenAIStreamGuardPolicy(ctx, s.cfg, c)
+	runawayGuard := newOpenAIStreamRunawayGuard(streamGuardPolicy, startTime)
+	var disconnectedAt time.Time
+	var postDisconnectDrainedBytes int64
+	var postDisconnectTimer *time.Timer
+	var postDisconnectCh <-chan time.Time
+	stopPostDisconnectTimer := func() {
+		if postDisconnectTimer == nil {
+			return
+		}
+		if !postDisconnectTimer.Stop() {
+			select {
+			case <-postDisconnectTimer.C:
+			default:
+			}
+		}
+		postDisconnectTimer = nil
+		postDisconnectCh = nil
+	}
+	defer stopPostDisconnectTimer()
+	markClientDisconnected := func(logMsg string) {
+		wasDisconnected := clientDisconnected
+		clientDisconnected = true
+		if !wasDisconnected {
+			disconnectedAt = time.Now()
+			if streamGuardPolicy.PostDisconnectDrainActive && streamGuardPolicy.PostDisconnectDrainTime > 0 {
+				postDisconnectTimer = time.NewTimer(streamGuardPolicy.PostDisconnectDrainTime)
+				postDisconnectCh = postDisconnectTimer.C
+			}
+		}
+		if logMsg != "" {
+			logger.LegacyPrintf("service.openai_gateway", "%s", logMsg)
+		}
+	}
+	var totalStreamTimer *time.Timer
+	var totalStreamCh <-chan time.Time
+	if runawayGuard != nil && streamGuardPolicy.MaxStreamDuration > 0 {
+		remaining := time.Until(startTime.Add(streamGuardPolicy.MaxStreamDuration))
+		if remaining <= 0 {
+			remaining = time.Nanosecond
+		}
+		totalStreamTimer = time.NewTimer(remaining)
+		totalStreamCh = totalStreamTimer.C
+		defer totalStreamTimer.Stop()
+	}
 	sawTerminalEvent := false
 	sawFailedEvent := false
 	failedRequestScoped := false
@@ -288,8 +333,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			_ = resp.Body.Close()
 			return
 		}
-		clientDisconnected = true
-		logger.LegacyPrintf("service.openai_gateway", "Client disconnected during streaming, continuing to drain upstream for billing")
+		markClientDisconnected("Client disconnected during streaming, continuing to drain upstream for billing")
 	}
 	completeGuardedEvent := func(queueDrained bool) {
 		completedProgressEvent := eventStartsClientOutput
@@ -302,8 +346,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			if shouldFlush {
 				if err := flushBuffered(); err != nil {
-					clientDisconnected = true
-					logger.LegacyPrintf("service.openai_gateway", "Client disconnected during streaming flush, continuing to drain upstream for billing")
+					markClientDisconnected("Client disconnected during streaming flush, continuing to drain upstream for billing")
 				} else {
 					clientOutputStarted = true
 					lastDownstreamWriteAt = time.Now()
@@ -332,15 +375,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		// Chat Completions error envelope loses the classification in strict clients.
 		payload := `{"type":"error","sequence_number":0,"code":` + strconv.Quote(code) + `,"message":` + strconv.Quote(message) + `,"param":null}`
 		if err := flushBuffered(); err != nil {
-			clientDisconnected = true
+			markClientDisconnected("")
 			return
 		}
 		if _, err := writePendingString("event: error\ndata: " + payload + "\n\n"); err != nil {
-			clientDisconnected = true
+			markClientDisconnected("")
 			return
 		}
 		if err := flushBuffered(); err != nil {
-			clientDisconnected = true
+			markClientDisconnected("")
 			return
 		}
 		clientOutputStarted = true
@@ -375,8 +418,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			return
 		}
 		if err := flushBuffered(); err != nil {
-			clientDisconnected = true
-			logger.LegacyPrintf("service.openai_gateway", "%s", disconnectMessage)
+			markClientDisconnected(disconnectMessage)
 			return
 		}
 		clientOutputStarted = true
@@ -543,13 +585,102 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		n, err := w.Write([]byte(value))
 		recordOpenAIStreamKeepaliveBytes(c, n)
 		if err != nil {
-			clientDisconnected = true
-			logger.LegacyPrintf("service.openai_gateway", "Client disconnected during streaming, continuing to drain upstream for billing")
+			markClientDisconnected("Client disconnected during streaming, continuing to drain upstream for billing")
+		}
+	}
+	abortOnRunawayTrip := func(trip *openAIStreamRunawayTrip) {
+		if trip == nil || streamEarlyErr != nil || sawTerminalEvent {
+			return
+		}
+		accountID := int64(0)
+		if account != nil {
+			accountID = account.ID
+		}
+		logger.LegacyPrintf(
+			"service.openai_gateway",
+			"openai.stream_runaway_aborted: account=%d model=%s reason=%s total_bytes=%d elapsed_ms=%d item_id=%s item_bytes=%d",
+			accountID, originalModel, trip.Reason, trip.TotalBytes, trip.Elapsed.Milliseconds(), trip.ItemID, trip.ItemBytes,
+		)
+		// Close upstream body immediately before Redis sticky eviction so any
+		// Redis latency never keeps a runaway upstream stream open.
+		_ = resp.Body.Close()
+		s.evictStickySessionOnRunaway(ctx, c, accountID)
+		if !clientDisconnected && !failureDelivered && !errorEventSent && !sawTerminalEvent {
+			applyAttemptResponseHeaders()
+			// If we tripped while an upstream SSE event was already partially written
+			// (e.g. `event:`/`data:` lines flushed before the terminating blank line),
+			// close that event first so `event: response.failed` is always a standalone frame.
+			if eventInProgress {
+				if _, err := writePendingString("\n"); err != nil {
+					markClientDisconnected("")
+				} else {
+					eventInProgress = false
+				}
+			}
+			if !clientDisconnected {
+				ssePayload := buildOpenAIRunawayResponseFailedSSE(responseID, originalModel, createdAtStamper.Value(), trip)
+				if _, err := writePendingString(ssePayload); err == nil {
+					if err := flushBuffered(); err == nil {
+						clientOutputStarted = true
+						failureDelivered = true
+						errorEventSent = true
+						lastDownstreamWriteAt = time.Now()
+						MarkResponseCommitted(c)
+					} else {
+						markClientDisconnected("")
+					}
+				} else {
+					markClientDisconnected("")
+				}
+			}
+		}
+		accountNeutral := trip.Reason != "repetition_loop" && streamGuardPolicy.isClientCustomTripReason(trip.Reason)
+		streamEarlyErr = &openAIStreamGuardAbortError{
+			msg:            fmt.Sprintf("upstream stream runaway aborted (%s): bytes=%d elapsed=%s", trip.Reason, trip.TotalBytes, trip.Elapsed.Round(time.Millisecond)),
+			accountNeutral: accountNeutral,
+		}
+	}
+	abortOnBoundedPostDisconnectDrain := func(reason string) {
+		if streamEarlyErr != nil {
+			return
+		}
+		accountID := int64(0)
+		if account != nil {
+			accountID = account.ID
+		}
+		elapsed := time.Since(disconnectedAt)
+		logger.LegacyPrintf(
+			"service.openai_gateway",
+			"openai.post_disconnect_drain_aborted: account=%d model=%s reason=%s drained_bytes=%d drained_ms=%d",
+			accountID, originalModel, reason, postDisconnectDrainedBytes, elapsed.Milliseconds(),
+		)
+		_ = resp.Body.Close()
+		streamEarlyErr = &openAIStreamGuardAbortError{
+			msg:            fmt.Sprintf("client disconnected; post-disconnect drain aborted (%s)", reason),
+			accountNeutral: true,
 		}
 	}
 	processSSELine := func(line string, queueDrained bool) {
 		if streamEarlyErr != nil {
 			return
+		}
+		now := time.Now()
+		if clientDisconnected && streamGuardPolicy.PostDisconnectDrainActive {
+			postDisconnectDrainedBytes += int64(len(line) + 1)
+			if streamGuardPolicy.PostDisconnectDrainBytes > 0 && postDisconnectDrainedBytes > streamGuardPolicy.PostDisconnectDrainBytes {
+				abortOnBoundedPostDisconnectDrain("max_bytes")
+				return
+			}
+			if streamGuardPolicy.PostDisconnectDrainTime > 0 && !disconnectedAt.IsZero() && now.Sub(disconnectedAt) >= streamGuardPolicy.PostDisconnectDrainTime {
+				abortOnBoundedPostDisconnectDrain("max_duration")
+				return
+			}
+		}
+		if runawayGuard != nil && !sawTerminalEvent {
+			if trip := runawayGuard.ObserveLine(line, now); trip != nil {
+				abortOnRunawayTrip(trip)
+				return
+			}
 		}
 		if eventType, ok := extractOpenAISSEEventLine(line); ok {
 			pendingSSEEventType = eventType
@@ -589,6 +720,12 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				suppressCurrentEvent = true
 			}
 			observer.ObserveOpenAI(dataBytes, eventType)
+			if runawayGuard != nil && !sawTerminalEvent {
+				if trip := runawayGuard.ObserveSSEData(eventType, dataBytes, now); trip != nil {
+					abortOnRunawayTrip(trip)
+					return
+				}
+			}
 			// 初始上游 data 的 type 只解析一次：原始值保持终止事件的精确匹配，规范化值供后续分支复用。
 			if openAIStreamEventIsTerminalWithType(data, eventType) {
 				sawTerminalEvent = true
@@ -922,8 +1059,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				eventInProgress = line != ""
 				if shouldFlush {
 					if err := flushBuffered(); err != nil {
-						clientDisconnected = true
-						logger.LegacyPrintf("service.openai_gateway", "Client disconnected during streaming flush, continuing to drain upstream for billing")
+						markClientDisconnected("Client disconnected during streaming flush, continuing to drain upstream for billing")
 					} else {
 						clientOutputStarted = true
 						lastDownstreamWriteAt = time.Now()
@@ -937,8 +1073,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		}
 	}
 
-	// 无超时/无 keepalive 的常见路径走同步扫描，减少 goroutine 与 channel 开销。
-	if streamInterval <= 0 && keepaliveInterval <= 0 && firstOutputTimeout <= 0 {
+	// 无超时/无 keepalive 且未启用 opt-in 流防护的常见路径走同步扫描，减少 goroutine 与 channel 开销。
+	if streamInterval <= 0 && keepaliveInterval <= 0 && firstOutputTimeout <= 0 && runawayGuard == nil && !streamGuardPolicy.PostDisconnectDrainActive {
 		defer putSSEScannerBuf64K(scanBuf)
 		for documentScanner.Scan() {
 			processSSELine(documentScanner.Text(), true)
@@ -1057,6 +1193,28 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				return finalizeStream()
 			}
 
+		case <-totalStreamCh:
+			if sawTerminalEvent {
+				_ = resp.Body.Close()
+				return finalizeStream()
+			}
+			if runawayGuard != nil {
+				abortOnRunawayTrip(&openAIStreamRunawayTrip{
+					Reason:     "max_stream_duration",
+					TotalBytes: runawayGuard.totalBytes,
+					Elapsed:    time.Since(startTime),
+					ItemID:     runawayGuard.activeItemID,
+					ItemBytes:  runawayGuard.activeItemBytes,
+				})
+				return resultWithUsage(), streamEarlyErr
+			}
+
+		case <-postDisconnectCh:
+			if clientDisconnected && streamGuardPolicy.PostDisconnectDrainActive {
+				abortOnBoundedPostDisconnectDrain("max_duration")
+				return resultWithUsage(), streamEarlyErr
+			}
+
 		case <-intervalCh:
 			if failureDelivered {
 				if failedRequestScoped {
@@ -1144,8 +1302,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				n, err := w.Write([]byte(":\n\n"))
 				recordOpenAIStreamKeepaliveBytes(c, n)
 				if err != nil {
-					clientDisconnected = true
-					logger.LegacyPrintf("service.openai_gateway", "Client disconnected during streaming, continuing to drain upstream for billing")
+					markClientDisconnected("Client disconnected during streaming, continuing to drain upstream for billing")
 					continue
 				}
 				flusher.Flush()
@@ -1153,13 +1310,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				continue
 			}
 			if _, err := writePendingString(":\n\n"); err != nil {
-				clientDisconnected = true
-				logger.LegacyPrintf("service.openai_gateway", "Client disconnected during streaming, continuing to drain upstream for billing")
+				markClientDisconnected("Client disconnected during streaming, continuing to drain upstream for billing")
 				continue
 			}
 			if err := flushBuffered(); err != nil {
-				clientDisconnected = true
-				logger.LegacyPrintf("service.openai_gateway", "Client disconnected during keepalive flush, continuing to drain upstream for billing")
+				markClientDisconnected("Client disconnected during keepalive flush, continuing to drain upstream for billing")
 			} else {
 				lastDownstreamWriteAt = time.Now()
 			}

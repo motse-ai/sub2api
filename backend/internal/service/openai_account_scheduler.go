@@ -566,6 +566,16 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		clearBinding()
 		return nil, false, nil
 	}
+	if accountDisablesStickyBinding(account) {
+		clearBinding()
+		return nil, false, nil
+	}
+	if accountExtraBool(account, AccountExtraIsFallbackKey) {
+		if policy := resolveOpenAIStreamGuardPolicy(ctx, s.service.cfg, nil); policy.SkipFallbackSticky {
+			clearBinding()
+			return nil, false, nil
+		}
+	}
 	if compatible, reason := s.isAccountRequestCompatibleReason(ctx, account, req); !compatible {
 		if reason == "model_not_supported" && s.shouldPreserveSticky(ctx, account, req) {
 			return nil, true, nil
@@ -1260,7 +1270,18 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 			}
 		}
 		preserveSticky := s.shouldPreserveWeightedSticky(ctx, req, fresh.ID)
-		if req.SessionHash != "" && !req.PreserveStickyBinding && !preserveSticky {
+		skipSticky := accountDisablesStickyBinding(fresh)
+		if !skipSticky && accountIsMarkedFallback(fresh) {
+			if policy := resolveOpenAIStreamGuardPolicy(ctx, s.service.cfg, nil); policy.SkipFallbackSticky {
+				skipSticky = true
+			}
+		}
+		if skipSticky {
+			if state := getOpenAIStreamGuardState(ctx); state != nil {
+				state.markSkipStickyAccount(fresh.ID)
+			}
+		}
+		if req.SessionHash != "" && !req.PreserveStickyBinding && !preserveSticky && !skipSticky {
 			_ = s.service.bindOpenAIStickySessionDuringSelection(ctx, req.GroupID, req.SessionHash, fresh.ID)
 		}
 		return markPreserveStickyBinding(attachSelectionProfitGate(ctx, &AccountSelectionResult{

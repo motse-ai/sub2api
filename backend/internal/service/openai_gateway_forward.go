@@ -759,6 +759,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			markPatchDelete("max_tokens")
 		}
 	}
+	if !isCompactRequest {
+		if accountCap, ok := resolveOpenAIResponsesAccountMaxOutputTokensCap(account, body); ok {
+			markPatchSet("max_output_tokens", accountCap)
+		}
+	}
 	if wsDecision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 &&
 		requestView.HasPreviousResponseID &&
 		!shouldKeepOpenAIResponsesPreviousResponseID(account, upstreamModel) {

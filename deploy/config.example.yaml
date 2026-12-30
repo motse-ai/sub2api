@@ -530,6 +530,22 @@ gateway:
     failure_threshold: 2
     window_seconds: 60
     ttl_seconds: 600
+  # OpenAI Responses（含 composite/pool 委派 Responses）流式失控防护与断连有界 drain。
+  # 严格 opt-in，默认全关闭，不影响未命中白名单且未携带 X-Sub2API-* 头的租户。
+  # 当 enabled: true 时必须至少配置 allowed_api_key_ids 或 allowed_group_ids 之一才会生效；
+  # 两者同时非空时为 AND 关系（API Key 与 Group 需同时命中）。
+  openai_stream_guard:
+    enabled: false
+    allowed_api_key_ids: []
+    allowed_group_ids: []
+    max_stream_bytes: 0                      # 例如 10485760 (10 MiB)；0 表示不限制
+    max_stream_duration_seconds: 0           # 例如 420；0 表示不限制
+    max_single_item_bytes: 0                 # 例如 3145728 (3 MiB)；0 表示不限制
+    max_single_item_duration_seconds: 0      # 例如 240；0 表示不限制
+    repetition_detection_enabled: false
+    post_disconnect_drain_timeout_seconds: 0 # 例如 15；与 max_bytes 均为 0 时沿用旧版无界 drain；任一 >0 时激活有界 drain，未指定维度默认补齐为 15s / 256 KiB
+    post_disconnect_drain_max_bytes: 0       # 例如 262144 (256 KiB)；与 timeout 均为 0 时关闭；任一 >0 时未指定维度默认补齐为 15s / 256 KiB
+    skip_fallback_account_sticky: false      # true 时显式标记 is_fallback=true 的兜底账号不写入长期 sticky_session
   # Grok free-tier local soft gate (scheduler filter only; admin QueryQuota/import probe bypasses it).
   # Enabled by default because free detection requires an explicit subscription_tier/plan_type of "free".
   # Stats/query failures fail open so DB issues do not block all Grok traffic.
