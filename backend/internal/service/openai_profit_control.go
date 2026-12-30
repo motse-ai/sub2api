@@ -345,6 +345,9 @@ func (s *OpenAIGatewayService) bindOpenAIStickySessionDuringSelection(ctx contex
 	if gatewayProfitControlGateActive(ctx) || preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
 		return nil
 	}
+	if s.shouldSkipStickyBindingForAccount(ctx, nil, accountID) {
+		return nil
+	}
 	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
 }
 
@@ -359,6 +362,9 @@ func (s *OpenAIGatewayService) BindStickySessionAfterProfitAdmission(ctx context
 		return nil
 	}
 	if preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
+		return nil
+	}
+	if s.shouldSkipStickyBindingForAccount(ctx, nil, accountID) {
 		return nil
 	}
 	if !gatewayProfitControlGateActive(ctx) {

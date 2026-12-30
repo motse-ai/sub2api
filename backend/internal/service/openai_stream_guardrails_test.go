@@ -1,0 +1,279 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+)
+
+func TestOpenAIStreamGuardPolicy_DefaultZeroValueOff(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+
+	cfg := &config.Config{}
+	policy := resolveOpenAIStreamGuardPolicy(context.Background(), cfg, c)
+	require.False(t, policy.RunawayEnabled)
+	require.False(t, policy.PostDisconnectDrainActive)
+	require.False(t, policy.SkipFallbackSticky)
+	require.Nil(t, newOpenAIStreamRunawayGuard(policy, time.Now()))
+}
+
+func TestOpenAIStreamGuardPolicy_ScopeAllowlistIsolation(t *testing.T) {
+	groupAllowed := int64(2)
+	groupOther := int64(99)
+	cfg := &config.Config{
+		Gateway: config.GatewayConfig{
+			OpenAIStreamGuard: config.GatewayOpenAIStreamGuardConfig{
+				Enabled:                           true,
+				AllowedAPIKeyIDs:                  []int64{73},
+				AllowedGroupIDs:                   []int64{2},
+				MaxStreamBytes:                    8 * 1024 * 1024,
+				PostDisconnectDrainTimeoutSeconds: 15,
+				SkipFallbackAccountSticky:         true,
+			},
+		},
+	}
+
+	// Non-matching API key gets zero behavior change.
+	ctxOtherKey := WithOpenAIStreamGuardContext(context.Background(), nil, 80, &groupAllowed, "sess-1")
+	pOtherKey := resolveOpenAIStreamGuardPolicy(ctxOtherKey, cfg, nil)
+	require.False(t, pOtherKey.RunawayEnabled)
+	require.False(t, pOtherKey.PostDisconnectDrainActive)
+	require.False(t, pOtherKey.SkipFallbackSticky)
+
+	// Non-matching group gets zero behavior change.
+	ctxOtherGroup := WithOpenAIStreamGuardContext(context.Background(), nil, 73, &groupOther, "sess-1")
+	pOtherGroup := resolveOpenAIStreamGuardPolicy(ctxOtherGroup, cfg, nil)
+	require.False(t, pOtherGroup.RunawayEnabled)
+	require.False(t, pOtherGroup.PostDisconnectDrainActive)
+
+	// Matching API key + group activates configured guardrails.
+	ctxMatch := WithOpenAIStreamGuardContext(context.Background(), nil, 73, &groupAllowed, "sess-1")
+	pMatch := resolveOpenAIStreamGuardPolicy(ctxMatch, cfg, nil)
+	require.True(t, pMatch.RunawayEnabled)
+	require.Equal(t, int64(8*1024*1024), pMatch.MaxStreamBytes)
+	require.True(t, pMatch.PostDisconnectDrainActive)
+	require.Equal(t, 15*time.Second, pMatch.PostDisconnectDrainTime)
+	require.Equal(t, defaultOptInPostDisconnectDrainBytes, pMatch.PostDisconnectDrainBytes)
+	require.True(t, pMatch.SkipFallbackSticky)
+}
+
+func TestOpenAIStreamGuardPolicy_OptInHeadersAndBounds(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	req.Header.Set(HeaderSub2APIStreamGuard, "1")
+	req.Header.Set(HeaderSub2APIStreamMaxBytes, "100") // below floor -> clamped to 256KB
+	req.Header.Set(HeaderSub2APIDisconnectDrainMaxSeconds, "10")
+	req.Header.Set(HeaderSub2APINoStickyFallback, "true")
+	c.Request = req
+
+	ctx := WithOpenAIStreamGuardContext(context.Background(), c, 73, nil, "sess-2")
+	policy := resolveOpenAIStreamGuardPolicy(ctx, &config.Config{}, c)
+	require.True(t, policy.RunawayEnabled)
+	require.True(t, policy.RepetitionDetection)
+	require.Equal(t, minOptInStreamMaxBytes, policy.MaxStreamBytes)
+	require.Equal(t, defaultOptInStreamMaxDuration, policy.MaxStreamDuration)
+	require.True(t, policy.PostDisconnectDrainActive)
+	require.Equal(t, 10*time.Second, policy.PostDisconnectDrainTime)
+	require.True(t, policy.SkipFallbackSticky)
+}
+
+func TestResolveOpenAIResponsesAccountMaxOutputTokensCap(t *testing.T) {
+	// Default account with no Extra -> no-op.
+	acctNoExtra := &Account{ID: 149}
+	capVal, ok := resolveOpenAIResponsesAccountMaxOutputTokensCap(acctNoExtra, []byte(`{"model":"gpt-6.1-sol"}`))
+	require.False(t, ok)
+	require.Zero(t, capVal)
+
+	// Account with opt-in cap in Extra -> injects when missing, clamps when higher, leaves alone when lower.
+	acctCapped := &Account{
+		ID:    239,
+		Extra: map[string]any{AccountExtraMaxOutputTokensCapKey: 32768},
+	}
+	capVal, ok = resolveOpenAIResponsesAccountMaxOutputTokensCap(acctCapped, []byte(`{"model":"gpt-6-luna"}`))
+	require.True(t, ok)
+	require.Equal(t, int64(32768), capVal)
+
+	capVal, ok = resolveOpenAIResponsesAccountMaxOutputTokensCap(acctCapped, []byte(`{"model":"gpt-6-luna","max_output_tokens":128000}`))
+	require.True(t, ok)
+	require.Equal(t, int64(32768), capVal)
+
+	capVal, ok = resolveOpenAIResponsesAccountMaxOutputTokensCap(acctCapped, []byte(`{"model":"gpt-6-luna","max_output_tokens":8192}`))
+	require.False(t, ok)
+	require.Zero(t, capVal)
+}
+
+func TestOpenAIStreamRunawayGuard_DetectsLimitsAndRepetitionWithoutFalsePositives(t *testing.T) {
+	now := time.Now()
+	policy := openAIResolvedStreamGuardPolicy{
+		RunawayEnabled:        true,
+		MaxStreamBytes:        64 * 1024,
+		MaxStreamDuration:     60 * time.Second,
+		MaxSingleItemBytes:    16 * 1024,
+		MaxSingleItemDuration: 30 * time.Second,
+		RepetitionDetection:   true,
+	}
+
+	t.Run("normal markdown table and prose do not trip", func(t *testing.T) {
+		g := newOpenAIStreamRunawayGuard(policy, now)
+		table := "| col1 | col2 | col3 |\n|------|------|------|\n" + strings.Repeat("| ---- | ---- | ---- |\n", 40)
+		payload := `{"type":"response.output_text.delta","item_id":"msg_1","delta":"` + strings.ReplaceAll(table, "\n", `\n`) + `"}`
+		require.Nil(t, g.ObserveSSEData("response.output_text.delta", []byte(payload), now.Add(time.Second)))
+	})
+
+	t.Run("degenerate repeating text trips repetition_loop", func(t *testing.T) {
+		g := newOpenAIStreamRunawayGuard(policy, now)
+		unit := "analyzing competitor sales trend 88 units; "
+		for i := 0; i < 60; i++ {
+			payload := `{"type":"response.output_text.delta","item_id":"msg_2","delta":"` + unit + `"}`
+			trip := g.ObserveSSEData("response.output_text.delta", []byte(payload), now.Add(time.Second))
+			if trip != nil {
+				require.Equal(t, "repetition_loop", trip.Reason)
+				require.Equal(t, "msg_2", trip.ItemID)
+				return
+			}
+		}
+		t.Fatalf("expected repetition_loop to trip")
+	})
+
+	t.Run("single item bytes trips max_single_item_bytes", func(t *testing.T) {
+		p := policy
+		p.RepetitionDetection = false
+		p.MaxSingleItemBytes = 1024
+		g := newOpenAIStreamRunawayGuard(p, now)
+		chunk := strings.Repeat("a", 600)
+		require.Nil(t, g.ObserveSSEData("response.function_call_arguments.delta", []byte(`{"item_id":"fc_1","delta":"`+chunk+`"}`), now.Add(time.Second)))
+		trip := g.ObserveSSEData("response.function_call_arguments.delta", []byte(`{"item_id":"fc_1","delta":"`+chunk+`"}`), now.Add(2*time.Second))
+		require.NotNil(t, trip)
+		require.Equal(t, "max_single_item_bytes", trip.Reason)
+		require.Equal(t, "fc_1", trip.ItemID)
+	})
+
+	t.Run("single item duration trips max_single_item_duration", func(t *testing.T) {
+		g := newOpenAIStreamRunawayGuard(policy, now)
+		require.Nil(t, g.ObserveSSEData("response.output_item.added", []byte(`{"item":{"id":"rs_1"}}`), now))
+		trip := g.ObserveSSEData("response.reasoning_text.delta", []byte(`{"item_id":"rs_1","delta":"thinking"}`), now.Add(31*time.Second))
+		require.NotNil(t, trip)
+		require.Equal(t, "max_single_item_duration", trip.Reason)
+	})
+}
+
+func TestOpenAIGatewayService_SkipStickyBindingForFallbackAndDisableFlag(t *testing.T) {
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+
+	// Account with disable_sticky_binding=true always skips sticky.
+	acctDisabled := &Account{ID: 239, Extra: map[string]any{AccountExtraDisableStickyBindingKey: true}}
+	require.True(t, svc.shouldSkipStickyBindingForAccount(context.Background(), acctDisabled, 239))
+
+	// Normal account with no opt-in header keeps sticky.
+	acctNormal := &Account{ID: 149, Priority: 1}
+	require.False(t, svc.shouldSkipStickyBindingForAccount(context.Background(), acctNormal, 149))
+
+	// Fallback account marked in request state skips sticky even when account ptr is nil (after-profit-admission path).
+	ctx := WithOpenAIStreamGuardContext(context.Background(), nil, 73, nil, "sess-abc")
+	getOpenAIStreamGuardState(ctx).markSkipStickyAccount(239)
+	require.True(t, svc.shouldSkipStickyBindingForAccount(ctx, nil, 239))
+	require.False(t, svc.shouldSkipStickyBindingForAccount(ctx, nil, 149))
+}
+
+type failingAfterFirstWriteRecorder struct {
+	*httptest.ResponseRecorder
+	writes int
+}
+
+func (f *failingAfterFirstWriteRecorder) Write(p []byte) (int, error) {
+	f.writes++
+	if f.writes > 1 {
+		return 0, errors.New("broken pipe")
+	}
+	return f.ResponseRecorder.Write(p)
+}
+
+func (f *failingAfterFirstWriteRecorder) Flush() {}
+
+type trackingCloseReader struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (r *trackingCloseReader) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+func TestHandleStreamingResponse_BoundedPostDisconnectDrainClosesUpstream(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	baseRec := httptest.NewRecorder()
+	rec := &failingAfterFirstWriteRecorder{ResponseRecorder: baseRec}
+	c, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	req.Header.Set(HeaderSub2APIDisconnectDrainMaxSeconds, "15")
+	req.Header.Set(HeaderSub2APIDisconnectDrainMaxBytes, "4096")
+	c.Request = req
+
+	var sse bytes.Buffer
+	sse.WriteString("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"delta\":\"hello\"}\n\n")
+	// Add > 8KB of additional streaming deltas after client disconnects.
+	for i := 0; i < 60; i++ {
+		sse.WriteString("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"delta\":\"" + strings.Repeat("x", 200) + "\"}\n\n")
+	}
+	body := &trackingCloseReader{Reader: bytes.NewReader(sse.Bytes())}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       body,
+	}
+
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	ctx := WithOpenAIStreamGuardContext(context.Background(), c, 73, nil, "sess-drain")
+	_, err := svc.handleStreamingResponseWithReasoning(ctx, resp, c, &Account{ID: 239, Platform: PlatformOpenAI}, time.Now(), "gpt-6.1-sol", "gpt-6-luna", "")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "post-disconnect drain aborted")
+	require.True(t, body.closed.Load(), "expected upstream resp.Body to be closed once post-disconnect drain cap was exceeded")
+}
+
+func TestHandleStreamingResponse_RunawayGuardEmitsResponseFailedAndClosesUpstream(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	req.Header.Set(HeaderSub2APIStreamGuard, "1")
+	c.Request = req
+
+	var sse bytes.Buffer
+	sse.WriteString("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_test_1\",\"model\":\"gpt-6.1-sol\"}}\n\n")
+	unit := "infinite looping phrase about 3d printer lubricant; "
+	for i := 0; i < 80; i++ {
+		sse.WriteString("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"delta\":\"" + unit + "\"}\n\n")
+	}
+	body := &trackingCloseReader{Reader: bytes.NewReader(sse.Bytes())}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       body,
+	}
+
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	ctx := WithOpenAIStreamGuardContext(context.Background(), c, 73, nil, "sess-runaway")
+	_, err := svc.handleStreamingResponseWithReasoning(ctx, resp, c, &Account{ID: 239, Platform: PlatformOpenAI}, time.Now(), "gpt-6.1-sol", "gpt-6-luna", "")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "upstream stream runaway aborted (repetition_loop)")
+	require.True(t, body.closed.Load(), "expected upstream resp.Body to be closed on runaway abort")
+	require.Contains(t, rec.Body.String(), "event: response.failed")
+	require.Contains(t, rec.Body.String(), OpenAIStreamRunawayErrorCode)
+}

@@ -1165,6 +1165,8 @@ type GatewayConfig struct {
 	OpenAIHTTP2 GatewayOpenAIHTTP2Config `mapstructure:"openai_http2"`
 	// OpenAIProxyStreamCircuit: Responses SSE 代理断流熔断策略。
 	OpenAIProxyStreamCircuit GatewayOpenAIProxyStreamCircuitConfig `mapstructure:"openai_proxy_stream_circuit"`
+	// OpenAIStreamGuard: Opt-in OpenAI Responses 流式失控防护、断连有界 drain 与兜底粘性控制（零值默认全关闭，不影响现有用户）。
+	OpenAIStreamGuard GatewayOpenAIStreamGuardConfig `mapstructure:"openai_stream_guard"`
 	// ImageConcurrency: 图片生成独立并发限制配置（默认关闭）
 	ImageConcurrency ImageConcurrencyConfig `mapstructure:"image_concurrency"`
 
@@ -1347,6 +1349,24 @@ type GatewayOpenAIProxyStreamCircuitConfig struct {
 	WindowSeconds int `mapstructure:"window_seconds"`
 	// TTLSeconds: 熔断项隔离持续时间（秒）。
 	TTLSeconds int `mapstructure:"ttl_seconds"`
+}
+
+// GatewayOpenAIStreamGuardConfig defines strictly opt-in guardrails for OpenAI
+// `/v1/responses` streams (runaway bytes/duration/repetition cutoffs, bounded
+// post-disconnect upstream drain, and fallback-account sticky suppression).
+// Zero values leave every check disabled so existing tenants see zero behavior change.
+type GatewayOpenAIStreamGuardConfig struct {
+	Enabled                           bool    `mapstructure:"enabled"`
+	AllowedAPIKeyIDs                  []int64 `mapstructure:"allowed_api_key_ids"`
+	AllowedGroupIDs                   []int64 `mapstructure:"allowed_group_ids"`
+	MaxStreamBytes                    int64   `mapstructure:"max_stream_bytes"`
+	MaxStreamDurationSeconds          int     `mapstructure:"max_stream_duration_seconds"`
+	MaxSingleItemBytes                int64   `mapstructure:"max_single_item_bytes"`
+	MaxSingleItemDurationSeconds      int     `mapstructure:"max_single_item_duration_seconds"`
+	RepetitionDetectionEnabled        bool    `mapstructure:"repetition_detection_enabled"`
+	PostDisconnectDrainTimeoutSeconds int     `mapstructure:"post_disconnect_drain_timeout_seconds"`
+	PostDisconnectDrainMaxBytes       int64   `mapstructure:"post_disconnect_drain_max_bytes"`
+	SkipFallbackAccountSticky         bool    `mapstructure:"skip_fallback_account_sticky"`
 }
 
 // UserMessageQueueConfig 用户消息串行队列配置
