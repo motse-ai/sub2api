@@ -461,6 +461,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 		account = latest
 		selection.Account = latest
+		service.MarkOpenAIStreamGuardSelectedAccount(requestCtx, h.cfg, account)
 		if selection.ProfitGateActive() {
 			bound, err := h.gatewayService.BindStickySessionAfterProfitAdmissionStatus(admissionCtx, schedAPIKey.GroupID, selectionSessionHash, account.ID)
 			if err != nil {

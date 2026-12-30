@@ -103,6 +103,31 @@ func WithOpenAIStreamGuardContext(
 	return context.WithValue(ctx, openAIStreamGuardContextKey{}, state)
 }
 
+// MarkOpenAIStreamGuardSkipStickyAccount records that sticky session binding must
+// be skipped for accountID on this request (e.g., when a selected account has
+// disable_sticky_binding=true or is_fallback=true under opt-in suppression).
+func MarkOpenAIStreamGuardSkipStickyAccount(ctx context.Context, accountID int64) {
+	if state := getOpenAIStreamGuardState(ctx); state != nil {
+		state.markSkipStickyAccount(accountID)
+	}
+}
+
+// MarkOpenAIStreamGuardSelectedAccount checks a freshly selected account once
+// (with zero extra Redis/DB calls) and marks it in request state if sticky binding
+// should be suppressed via account-level disable_sticky_binding or opt-in is_fallback.
+func MarkOpenAIStreamGuardSelectedAccount(ctx context.Context, cfg *config.Config, account *Account) {
+	if account == nil || account.ID <= 0 {
+		return
+	}
+	if accountDisablesStickyBinding(account) {
+		MarkOpenAIStreamGuardSkipStickyAccount(ctx, account.ID)
+		return
+	}
+	if accountIsMarkedFallback(account) && resolveOpenAIStreamGuardPolicy(ctx, cfg, nil).SkipFallbackSticky {
+		MarkOpenAIStreamGuardSkipStickyAccount(ctx, account.ID)
+	}
+}
+
 // UpdateOpenAIStreamGuardSessionHash updates the effective sticky session hash
 // stored in the request guard state (for example after pool mode derives a
 // session hash from the selected account).
@@ -383,31 +408,46 @@ func resolveOpenAIStreamGuardPolicy(ctx context.Context, cfg *config.Config, c *
 	}
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIStreamMaxBytes, minOptInStreamMaxBytes, maxOptInStreamMaxBytes); ok {
 		out.RunawayEnabled = true
-		out.MaxStreamBytes = v
-		out.ClientCustomMaxBytes = true
+		if out.MaxStreamBytes <= 0 || v < out.MaxStreamBytes {
+			out.MaxStreamBytes = v
+			out.ClientCustomMaxBytes = true
+		}
 	}
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIStreamMaxSeconds, minOptInStreamMaxSeconds, maxOptInStreamMaxSeconds); ok {
 		out.RunawayEnabled = true
-		out.MaxStreamDuration = time.Duration(v) * time.Second
-		out.ClientCustomMaxDuration = true
+		dur := time.Duration(v) * time.Second
+		if out.MaxStreamDuration <= 0 || dur < out.MaxStreamDuration {
+			out.MaxStreamDuration = dur
+			out.ClientCustomMaxDuration = true
+		}
 	}
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIStreamMaxItemBytes, minOptInSingleItemMaxBytes, maxOptInSingleItemMaxBytes); ok {
 		out.RunawayEnabled = true
-		out.MaxSingleItemBytes = v
-		out.ClientCustomMaxItemBytes = true
+		if out.MaxSingleItemBytes <= 0 || v < out.MaxSingleItemBytes {
+			out.MaxSingleItemBytes = v
+			out.ClientCustomMaxItemBytes = true
+		}
 	}
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIStreamMaxItemSeconds, minOptInSingleItemMaxSeconds, maxOptInSingleItemMaxSeconds); ok {
 		out.RunawayEnabled = true
-		out.MaxSingleItemDuration = time.Duration(v) * time.Second
-		out.ClientCustomMaxItemDuration = true
+		dur := time.Duration(v) * time.Second
+		if out.MaxSingleItemDuration <= 0 || dur < out.MaxSingleItemDuration {
+			out.MaxSingleItemDuration = dur
+			out.ClientCustomMaxItemDuration = true
+		}
 	}
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIDisconnectDrainMaxSeconds, minOptInDrainSeconds, maxOptInDrainSeconds); ok {
 		out.PostDisconnectDrainActive = true
-		out.PostDisconnectDrainTime = time.Duration(v) * time.Second
+		dur := time.Duration(v) * time.Second
+		if out.PostDisconnectDrainTime <= 0 || dur < out.PostDisconnectDrainTime {
+			out.PostDisconnectDrainTime = dur
+		}
 	}
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIDisconnectDrainMaxBytes, minOptInDrainBytes, maxOptInDrainBytes); ok {
 		out.PostDisconnectDrainActive = true
-		out.PostDisconnectDrainBytes = v
+		if out.PostDisconnectDrainBytes <= 0 || v < out.PostDisconnectDrainBytes {
+			out.PostDisconnectDrainBytes = v
+		}
 	}
 	if out.PostDisconnectDrainActive {
 		if out.PostDisconnectDrainTime <= 0 {
@@ -581,9 +621,16 @@ func (s *OpenAIGatewayService) shouldSkipStickyBindingForAccount(
 		// Strictly opt-in: zero Redis/DB lookups on the sticky bind hot path for other tenants.
 		return false
 	}
-	if account == nil && s != nil && accountID > 0 && (s.schedulerSnapshot != nil || s.accountRepo != nil) {
-		if resolved, err := s.getSchedulableAccount(ctx, accountID); err == nil && resolved != nil {
-			account = resolved
+	if account == nil && s != nil && accountID > 0 {
+		if s.schedulerSnapshot != nil {
+			if resolved, err := s.schedulerSnapshot.GetAccount(ctx, accountID); err == nil && resolved != nil {
+				account = resolved
+			}
+		}
+		if account == nil && s.accountRepo != nil {
+			if resolved, err := s.accountRepo.GetByID(ctx, accountID); err == nil && resolved != nil {
+				account = resolved
+			}
 		}
 	}
 	return accountDisablesStickyBinding(account) || accountIsMarkedFallback(account)
@@ -646,10 +693,18 @@ func (s *OpenAIGatewayService) evictStickySessionOnRunaway(ctx context.Context, 
 			groupID = &gid
 		}
 	}
+	// Detach from request ctx cancellation so sticky eviction still succeeds when
+	// runaway trips during post-disconnect drain (where request ctx is already canceled).
+	evictBaseCtx := context.Background()
+	if ctx != nil {
+		evictBaseCtx = context.WithoutCancel(ctx)
+	}
+	evictCtx, cancelEvict := context.WithTimeout(evictBaseCtx, 3*time.Second)
+	defer cancelEvict()
 	// Only evict the sticky binding if it actually points to the runaway account,
 	// so a failover attempt onto account B never deletes a healthy binding to A.
 	if accountID > 0 {
-		boundID, err := s.getStickySessionAccountID(ctx, groupID, sessionHash)
+		boundID, err := s.getStickySessionAccountID(evictCtx, groupID, sessionHash)
 		if err != nil || boundID != accountID {
 			return
 		}
@@ -657,7 +712,7 @@ func (s *OpenAIGatewayService) evictStickySessionOnRunaway(ctx context.Context, 
 	if !state.markStickyEvicted() {
 		return
 	}
-	_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
+	_ = s.deleteStickySessionAccountID(evictCtx, groupID, sessionHash)
 }
 
 type openAIStreamRunawayTrip struct {

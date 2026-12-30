@@ -422,4 +422,43 @@ func TestLegacyScheduler_SuppressesFallbackStickyBinding(t *testing.T) {
 	// shouldClearSuppressedStickyAccount evicts fallback / disable_sticky_binding accounts on legacy sticky hit.
 	require.True(t, svc.shouldClearSuppressedStickyAccount(ctx, fallbackAcct))
 	require.False(t, svc.shouldClearSuppressedStickyAccount(ctx, normalAcct))
+
+	// evictStickySessionOnRunaway must still succeed when request ctx is already canceled (post-disconnect drain).
+	canceledCtx, cancel := context.WithCancel(WithOpenAIStreamGuardContext(context.Background(), c, 73, nil, "sess-evict"))
+	require.NoError(t, svc.setStickySessionAccountID(context.Background(), nil, "sess-evict", 239, time.Minute))
+	cancel()
+	svc.evictStickySessionOnRunaway(canceledCtx, c, 239)
+	_, err = svc.getStickySessionAccountID(context.Background(), nil, "sess-evict")
+	require.Error(t, err)
+
+	// Admin-configured limits cannot be loosened by client headers, only tightened.
+	groupID := int64(2)
+	strictCfg := &config.Config{
+		Gateway: config.GatewayConfig{
+			OpenAIStreamGuard: config.GatewayOpenAIStreamGuardConfig{
+				Enabled:                  true,
+				AllowedAPIKeyIDs:         []int64{73},
+				AllowedGroupIDs:          []int64{2},
+				MaxStreamBytes:           8 * 1024 * 1024,
+				MaxStreamDurationSeconds: 300,
+			},
+		},
+	}
+	reqLoosen := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	reqLoosen.Header.Set(HeaderSub2APIStreamMaxBytes, "67108864") // 64 MiB > 8 MiB admin cap
+	reqLoosen.Header.Set(HeaderSub2APIStreamMaxSeconds, "1800")   // 1800s > 300s admin cap
+	cLoosen, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cLoosen.Request = reqLoosen
+	pLoosen := resolveOpenAIStreamGuardPolicy(WithOpenAIStreamGuardContext(context.Background(), cLoosen, 73, &groupID, "s"), strictCfg, cLoosen)
+	require.Equal(t, int64(8*1024*1024), pLoosen.MaxStreamBytes)
+	require.Equal(t, 300*time.Second, pLoosen.MaxStreamDuration)
+	require.False(t, pLoosen.ClientCustomMaxBytes)
+
+	// MarkOpenAIStreamGuardSelectedAccount suppresses BindStickySession even when policy is off and account ptr is nil.
+	disableAcct := &Account{ID: 301, Extra: map[string]any{AccountExtraDisableStickyBindingKey: true}}
+	plainCtx := WithOpenAIStreamGuardContext(context.Background(), nil, 99, nil, "sess-disable")
+	MarkOpenAIStreamGuardSelectedAccount(plainCtx, &config.Config{}, disableAcct)
+	require.NoError(t, svc.BindStickySession(plainCtx, nil, "sess-disable", 301))
+	_, err = svc.getStickySessionAccountID(context.Background(), nil, "sess-disable")
+	require.Error(t, err)
 }

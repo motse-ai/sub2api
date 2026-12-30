@@ -1014,6 +1014,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 			service.UpdateOpenAIStreamGuardSessionHash(c.Request.Context(), sessionHash)
 		}
+		service.MarkOpenAIStreamGuardSelectedAccount(c.Request.Context(), h.cfg, account)
 		reqLog.Debug("openai.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 

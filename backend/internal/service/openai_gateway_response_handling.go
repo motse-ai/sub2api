@@ -601,8 +601,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			"openai.stream_runaway_aborted: account=%d model=%s reason=%s total_bytes=%d elapsed_ms=%d item_id=%s item_bytes=%d",
 			accountID, originalModel, trip.Reason, trip.TotalBytes, trip.Elapsed.Milliseconds(), trip.ItemID, trip.ItemBytes,
 		)
-		s.evictStickySessionOnRunaway(ctx, c, accountID)
+		// Close upstream body immediately before Redis sticky eviction so any
+		// Redis latency never keeps a runaway upstream stream open.
 		_ = resp.Body.Close()
+		s.evictStickySessionOnRunaway(ctx, c, accountID)
 		if !clientDisconnected && !failureDelivered && !errorEventSent && !sawTerminalEvent {
 			applyAttemptResponseHeaders()
 			// If we tripped while an upstream SSE event was already partially written
@@ -674,7 +676,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				return
 			}
 		}
-		if runawayGuard != nil {
+		if runawayGuard != nil && !sawTerminalEvent {
 			if trip := runawayGuard.ObserveLine(line, now); trip != nil {
 				abortOnRunawayTrip(trip)
 				return
@@ -718,7 +720,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				suppressCurrentEvent = true
 			}
 			observer.ObserveOpenAI(dataBytes, eventType)
-			if runawayGuard != nil {
+			if runawayGuard != nil && !sawTerminalEvent {
 				if trip := runawayGuard.ObserveSSEData(eventType, dataBytes, now); trip != nil {
 					abortOnRunawayTrip(trip)
 					return
@@ -1192,6 +1194,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 
 		case <-totalStreamCh:
+			if sawTerminalEvent {
+				_ = resp.Body.Close()
+				return finalizeStream()
+			}
 			if runawayGuard != nil {
 				abortOnRunawayTrip(&openAIStreamRunawayTrip{
 					Reason:     "max_stream_duration",
