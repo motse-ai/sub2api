@@ -1,5 +1,5 @@
 # Builds the local anthropic image and updates Cloud Run service sub2api.
-# The deploy branch is deploy/v0.2.28. motse/main is still the 0.2.9 line.
+# The deploy branch is deploy/v0.2.33. motse/main is still the 0.2.9 line.
 steps:
   - id: Build
     name: gcr.io/cloud-builders/docker
@@ -12,9 +12,9 @@ steps:
       - -t
       - us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/sub2api:$COMMIT_SHA
       - -t
-      - us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/sub2api:0.2.28-anthropic
+      - us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/sub2api:0.2.33-anthropic
       - --build-arg
-      - VERSION=0.2.28
+      - VERSION=0.2.33
       - --build-arg
       - COMMIT=$COMMIT_SHA
       - --build-arg

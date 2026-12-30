@@ -22,7 +22,7 @@ import (
 // upstreams, exactly like every other Kimi model, so clients that still hold
 // the previous none-only catalog keep working with K3.1's default effort.
 func TestKimiK31MappedReasoningAcrossProtocols(t *testing.T) {
-	for _, model := range []string{"k3.1-pro", "k3.1-pro-highspeed"} {
+	for _, model := range []string{"k3.1-pro", "k3.1-pro-highspeed", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"} {
 		for _, protocol := range []string{"responses", "chat/completions", "messages"} {
 			for _, effort := range []string{"max", "medium", "none"} {
 				t.Run(fmt.Sprintf("%s/%s/%s", model, protocol, effort), func(t *testing.T) {
@@ -46,10 +46,18 @@ func TestKimiK31MappedReasoningAcrossProtocols(t *testing.T) {
 					}
 					payload, err := json.Marshal(body)
 					require.NoError(t, err)
-					response := `data: {"type":"response.completed","response":{"id":"resp_kimi","model":"` + model + `","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":2}}}` + "\n\n"
-					upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(response))}}
-					svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 					account := rawGPT56ResponsesAPIKeyAccount("public-kimi", model)
+					// kimi-* models require thinking passback, so local deploy routes
+					// Messages through Chat Completions even when the Responses probe is unset.
+					messagesViaChat := protocol == "messages" && strings.HasPrefix(model, "kimi-")
+					response := `data: {"type":"response.completed","response":{"id":"resp_kimi","model":"` + model + `","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":2}}}` + "\n\n"
+					contentType := "text/event-stream"
+					if messagesViaChat {
+						response = `{"id":"chatcmpl_kimi","object":"chat.completion","model":"` + model + `","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`
+						contentType = "application/json"
+					}
+					upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{contentType}}, Body: io.NopCloser(strings.NewReader(response))}}
+					svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 					c, _ := gin.CreateTestContext(httptest.NewRecorder())
 					c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+protocol, strings.NewReader(string(payload)))
 					SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
@@ -65,8 +73,13 @@ func TestKimiK31MappedReasoningAcrossProtocols(t *testing.T) {
 					require.NoError(t, err)
 					require.NotNil(t, result)
 					require.NotNil(t, upstream.lastReq)
-					require.Equal(t, "/v1/responses", upstream.lastReq.URL.Path)
 					require.Equal(t, model, gjson.GetBytes(upstream.lastBody, "model").String())
+					if messagesViaChat {
+						require.Equal(t, "/v1/chat/completions", upstream.lastReq.URL.Path)
+						require.Equal(t, effort, gjson.GetBytes(upstream.lastBody, "reasoning_effort").String())
+						return
+					}
+					require.Equal(t, "/v1/responses", upstream.lastReq.URL.Path)
 					if protocol == "responses" && effort == "none" {
 						require.False(t, gjson.GetBytes(upstream.lastBody, "reasoning.effort").Exists())
 						return
@@ -79,7 +92,7 @@ func TestKimiK31MappedReasoningAcrossProtocols(t *testing.T) {
 }
 
 func TestKimiK31NoneFollowsCompatibleUpstreamFilters(t *testing.T) {
-	for _, model := range []string{"k3.1-pro", "k3.1-pro-highspeed"} {
+	for _, model := range []string{"k3.1-pro", "k3.1-pro-highspeed", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"} {
 		for _, requested := range []string{model, "public-kimi"} {
 			t.Run(model+"/"+requested, func(t *testing.T) {
 				account := rawGPT56ResponsesAPIKeyAccount(requested, model)
