@@ -121,6 +121,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	if service.IsImageGenerationIntentForPlatformValidated("/v1/responses", reqModel, body, openAICompatibleRequestPlatform(c.Request.Context(), apiKey)) {
 		requestCtx = service.WithOpenAIImageGenerationIntent(requestCtx)
 	}
+	requestCtx = service.WithOpenAIStreamGuardContext(requestCtx, c, apiKey.ID, apiKey.GroupID, "")
 	c.Request = c.Request.WithContext(requestCtx)
 
 	// 解析渠道级模型映射
@@ -543,8 +544,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			// 链完成，错误信封已是 OpenAI Responses 风格，不再二次包装。
 			// promptCacheKey 由链内从 body 派生（与 OpenAI handler Responses 路径一致）。
 			setOpenAIClientTransportHTTP(c)
-			delegatedCtx := service.WithOpenAIStreamGuardContext(attemptCtx, c, apiKey.ID, apiKey.GroupID, sessionHash)
-			openAIResult, delegateErr := h.openAIGatewayService.Forward(delegatedCtx, c, account, forwardBody)
+			service.UpdateOpenAIStreamGuardSessionHash(attemptCtx, selectionSessionHash)
+			openAIResult, delegateErr := h.openAIGatewayService.Forward(attemptCtx, c, account, forwardBody)
 			delegated = true
 			delegatedResult = openAIResult
 			result = adaptOpenAIForwardResultToForwardResult(openAIResult)
@@ -706,7 +707,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 
 		stickyGuard.MarkServed()
-		if stickyGuard.ShouldRefreshOnSuccess(schedAPIKey.GroupID, account.ID) {
+		skipStickyByGuard := h.openAIGatewayService != nil && h.openAIGatewayService.ShouldSkipStickyBinding(requestCtx, account)
+		if !skipStickyByGuard && stickyGuard.ShouldRefreshOnSuccess(schedAPIKey.GroupID, account.ID) {
 			bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(requestCtx), 5*time.Second)
 			replaceable := stickyGuard.ReplaceableAccountIDs(schedAPIKey.GroupID, account.ID, nil)
 			if bindErr := h.gatewayService.BindStickySessionUnlessRebound(bindCtx, schedAPIKey.GroupID, selectionSessionHash, account.ID, replaceable); bindErr != nil {

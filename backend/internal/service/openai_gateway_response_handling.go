@@ -603,24 +603,36 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		)
 		s.evictStickySessionOnRunaway(ctx, c, accountID)
 		_ = resp.Body.Close()
-		if !clientDisconnected && !failureDelivered && !errorEventSent {
+		if !clientDisconnected && !failureDelivered && !errorEventSent && !sawTerminalEvent {
 			applyAttemptResponseHeaders()
-			ssePayload := buildOpenAIRunawayResponseFailedSSE(responseID, originalModel, createdAtStamper.Value(), trip)
-			if _, err := writePendingString(ssePayload); err == nil {
-				if err := flushBuffered(); err == nil {
-					clientOutputStarted = true
-					failureDelivered = true
-					errorEventSent = true
-					lastDownstreamWriteAt = time.Now()
-					MarkResponseCommitted(c)
+			// If we tripped while an upstream SSE event was already partially written
+			// (e.g. `event:`/`data:` lines flushed before the terminating blank line),
+			// close that event first so `event: response.failed` is always a standalone frame.
+			if eventInProgress {
+				if _, err := writePendingString("\n"); err != nil {
+					markClientDisconnected("")
+				} else {
+					eventInProgress = false
+				}
+			}
+			if !clientDisconnected {
+				ssePayload := buildOpenAIRunawayResponseFailedSSE(responseID, originalModel, createdAtStamper.Value(), trip)
+				if _, err := writePendingString(ssePayload); err == nil {
+					if err := flushBuffered(); err == nil {
+						clientOutputStarted = true
+						failureDelivered = true
+						errorEventSent = true
+						lastDownstreamWriteAt = time.Now()
+						MarkResponseCommitted(c)
+					} else {
+						markClientDisconnected("")
+					}
 				} else {
 					markClientDisconnected("")
 				}
-			} else {
-				markClientDisconnected("")
 			}
 		}
-		accountNeutral := trip.Reason != "repetition_loop" && streamGuardPolicy.HasClientCustomLimits
+		accountNeutral := trip.Reason != "repetition_loop" && streamGuardPolicy.isClientCustomTripReason(trip.Reason)
 		streamEarlyErr = &openAIStreamGuardAbortError{
 			msg:            fmt.Sprintf("upstream stream runaway aborted (%s): bytes=%d elapsed=%s", trip.Reason, trip.TotalBytes, trip.Elapsed.Round(time.Millisecond)),
 			accountNeutral: accountNeutral,

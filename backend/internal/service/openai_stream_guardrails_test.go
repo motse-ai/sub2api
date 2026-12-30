@@ -61,14 +61,14 @@ func TestOpenAIStreamGuardPolicy_ScopeAllowlistIsolation(t *testing.T) {
 	require.False(t, pOtherGroup.RunawayEnabled)
 	require.False(t, pOtherGroup.PostDisconnectDrainActive)
 
-	// Matching API key + group activates configured guardrails.
+	// Matching API key + group activates configured guardrails; unconfigured drain dimension stays 0 (unlimited).
 	ctxMatch := WithOpenAIStreamGuardContext(context.Background(), nil, 73, &groupAllowed, "sess-1")
 	pMatch := resolveOpenAIStreamGuardPolicy(ctxMatch, cfg, nil)
 	require.True(t, pMatch.RunawayEnabled)
 	require.Equal(t, int64(8*1024*1024), pMatch.MaxStreamBytes)
 	require.True(t, pMatch.PostDisconnectDrainActive)
 	require.Equal(t, 15*time.Second, pMatch.PostDisconnectDrainTime)
-	require.Equal(t, defaultOptInPostDisconnectDrainBytes, pMatch.PostDisconnectDrainBytes)
+	require.Zero(t, pMatch.PostDisconnectDrainBytes)
 	require.True(t, pMatch.SkipFallbackSticky)
 }
 
@@ -125,6 +125,10 @@ func TestResolveOpenAIResponsesAccountMaxOutputTokensCap(t *testing.T) {
 	require.Zero(t, capVal)
 
 	capVal, ok = resolveOpenAIResponsesAccountMaxOutputTokensCap(acctCapped, []byte(`{"model":"gpt-6-luna","max_output_tokens":"1000"}`))
+	require.False(t, ok)
+	require.Zero(t, capVal)
+
+	capVal, ok = resolveOpenAIResponsesAccountMaxOutputTokensCap(acctCapped, []byte(`{"model":"gpt-6-luna","max_tokens":"1000"}`))
 	require.False(t, ok)
 	require.Zero(t, capVal)
 
@@ -328,4 +332,94 @@ func TestHandleStreamingResponse_RunawayGuardEmitsResponseFailedAndClosesUpstrea
 	require.Contains(t, rec.Body.String(), "event: response.failed")
 	require.Contains(t, rec.Body.String(), OpenAIStreamRunawayErrorCode)
 	require.Contains(t, rec.Body.String(), `"output":[]`)
+}
+
+func TestHandleStreamingResponse_RunawayMidEventClosesPreviousSSEEventCleanly(t *testing.T) {
+	// Verify nil guard methods do not panic.
+	var nilGuard *openAIStreamRunawayGuard
+	require.Nil(t, nilGuard.ObserveLine("data: {}", time.Now()))
+	require.Nil(t, nilGuard.ObserveSSEData("response.output_text.delta", []byte(`{}`), time.Now()))
+
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	req.Header.Set(HeaderSub2APIStreamMaxBytes, "262144") // 256 KiB floor
+	c.Request = req
+
+	// Emit response.created, then an event whose `data:` line alone trips max_stream_bytes
+	// BEFORE its terminating blank line is written.
+	var sse bytes.Buffer
+	_, _ = sse.WriteString("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_mid_1\",\"model\":\"gpt-6.1-sol\"}}\n\n")
+	// Write chunks totaling > 256 KiB where the triggering event has `event:` already written.
+	chunk := strings.Repeat("a", 60*1024)
+	for i := 0; i < 4; i++ {
+		_, _ = sse.WriteString("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"delta\":\"" + chunk + "\"}\n\n")
+	}
+	// Triggering event: `event:` line fits under 256 KiB, `data:` line crosses 256 KiB while eventInProgress==true.
+	_, _ = sse.WriteString("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"delta\":\"" + strings.Repeat("b", 40*1024) + "\"}\n\n")
+
+	body := &trackingCloseReader{Reader: bytes.NewReader(sse.Bytes())}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       body,
+	}
+
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	ctx := WithOpenAIStreamGuardContext(context.Background(), c, 73, nil, "sess-mid")
+	_, err := svc.handleStreamingResponseWithReasoning(ctx, resp, c, &Account{ID: 239, Platform: PlatformOpenAI}, time.Now(), "gpt-6.1-sol", "gpt-6-luna", "")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "max_stream_bytes")
+	require.True(t, IsOpenAIStreamGuardAccountNeutralError(err))
+
+	// Parse emitted SSE blocks by `\n\n` and verify the final block is a standalone valid response.failed JSON event.
+	blocks := strings.Split(strings.TrimSpace(rec.Body.String()), "\n\n")
+	require.NotEmpty(t, blocks)
+	lastBlock := strings.TrimSpace(blocks[len(blocks)-1])
+	require.True(t, strings.HasPrefix(lastBlock, "event: response.failed\ndata: "), "expected standalone response.failed event, got: %q", lastBlock)
+	dataPart := strings.TrimSpace(strings.TrimPrefix(lastBlock, "event: response.failed\ndata: "))
+	require.True(t, gjson.Valid(dataPart), "response.failed data must be valid JSON, got: %q", dataPart)
+	require.Equal(t, "response.failed", gjson.Get(dataPart, "type").String())
+	require.Equal(t, OpenAIStreamRunawayErrorCode, gjson.Get(dataPart, "response.error.code").String())
+}
+
+func TestLegacyScheduler_SuppressesFallbackStickyBinding(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	req.Header.Set(HeaderSub2APINoStickyFallback, "1")
+	c.Request = req
+
+	cache := &stubGatewayCache{sessionBindings: map[string]int64{}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, cache: cache}
+	ctx := WithOpenAIStreamGuardContext(context.Background(), c, 73, nil, "sess-legacy")
+
+	fallbackAcct := &Account{
+		ID:       239,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+		Extra:    map[string]any{AccountExtraIsFallbackKey: true},
+	}
+	normalAcct := &Account{
+		ID:       149,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+	}
+
+	// Legacy bind must skip fallback account when X-Sub2API-No-Sticky-Fallback is set.
+	svc.bindLegacyStickyCandidate(ctx, nil, "sess-legacy", fallbackAcct, OpenAIUpstreamTransportAny)
+	_, err := svc.getStickySessionAccountID(ctx, nil, "sess-legacy")
+	require.Error(t, err)
+
+	// Legacy bind still binds normal primary accounts.
+	svc.bindLegacyStickyCandidate(ctx, nil, "sess-legacy", normalAcct, OpenAIUpstreamTransportAny)
+	boundID, err := svc.getStickySessionAccountID(ctx, nil, "sess-legacy")
+	require.NoError(t, err)
+	require.Equal(t, int64(149), boundID)
+
+	// shouldClearSuppressedStickyAccount evicts fallback / disable_sticky_binding accounts on legacy sticky hit.
+	require.True(t, svc.shouldClearSuppressedStickyAccount(ctx, fallbackAcct))
+	require.False(t, svc.shouldClearSuppressedStickyAccount(ctx, normalAcct))
 }

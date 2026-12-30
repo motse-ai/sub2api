@@ -36,12 +36,10 @@ const (
 )
 
 const (
-	defaultOptInStreamMaxBytes           int64 = 10 * 1024 * 1024
-	defaultOptInStreamMaxDuration              = 420 * time.Second
-	defaultOptInSingleItemMaxBytes       int64 = 3 * 1024 * 1024
-	defaultOptInSingleItemMaxDuration          = 240 * time.Second
-	defaultOptInPostDisconnectDrainTime        = 15 * time.Second
-	defaultOptInPostDisconnectDrainBytes int64 = 256 * 1024
+	defaultOptInStreamMaxBytes        int64 = 10 * 1024 * 1024
+	defaultOptInStreamMaxDuration           = 420 * time.Second
+	defaultOptInSingleItemMaxBytes    int64 = 3 * 1024 * 1024
+	defaultOptInSingleItemMaxDuration       = 240 * time.Second
 
 	minOptInStreamMaxBytes       int64 = 256 * 1024
 	maxOptInStreamMaxBytes       int64 = 64 * 1024 * 1024
@@ -274,17 +272,35 @@ func openAIStreamGuardConfigMatchesScope(cfg config.GatewayOpenAIStreamGuardConf
 }
 
 type openAIResolvedStreamGuardPolicy struct {
-	RunawayEnabled            bool
-	MaxStreamBytes            int64
-	MaxStreamDuration         time.Duration
-	MaxSingleItemBytes        int64
-	MaxSingleItemDuration     time.Duration
-	RepetitionDetection       bool
-	PostDisconnectDrainActive bool
-	PostDisconnectDrainTime   time.Duration
-	PostDisconnectDrainBytes  int64
-	SkipFallbackSticky        bool
-	HasClientCustomLimits     bool
+	RunawayEnabled              bool
+	MaxStreamBytes              int64
+	MaxStreamDuration           time.Duration
+	MaxSingleItemBytes          int64
+	MaxSingleItemDuration       time.Duration
+	RepetitionDetection         bool
+	PostDisconnectDrainActive   bool
+	PostDisconnectDrainTime     time.Duration
+	PostDisconnectDrainBytes    int64
+	SkipFallbackSticky          bool
+	ClientCustomMaxBytes        bool
+	ClientCustomMaxDuration     bool
+	ClientCustomMaxItemBytes    bool
+	ClientCustomMaxItemDuration bool
+}
+
+func (p openAIResolvedStreamGuardPolicy) isClientCustomTripReason(reason string) bool {
+	switch reason {
+	case "max_stream_bytes":
+		return p.ClientCustomMaxBytes
+	case "max_stream_duration":
+		return p.ClientCustomMaxDuration
+	case "max_single_item_bytes":
+		return p.ClientCustomMaxItemBytes
+	case "max_single_item_duration":
+		return p.ClientCustomMaxItemDuration
+	default:
+		return false
+	}
 }
 
 func resolveOpenAIStreamGuardPolicy(ctx context.Context, cfg *config.Config, c *gin.Context) openAIResolvedStreamGuardPolicy {
@@ -366,22 +382,22 @@ func resolveOpenAIStreamGuardPolicy(ctx context.Context, cfg *config.Config, c *
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIStreamMaxBytes, minOptInStreamMaxBytes, maxOptInStreamMaxBytes); ok {
 		out.RunawayEnabled = true
 		out.MaxStreamBytes = v
-		out.HasClientCustomLimits = true
+		out.ClientCustomMaxBytes = true
 	}
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIStreamMaxSeconds, minOptInStreamMaxSeconds, maxOptInStreamMaxSeconds); ok {
 		out.RunawayEnabled = true
 		out.MaxStreamDuration = time.Duration(v) * time.Second
-		out.HasClientCustomLimits = true
+		out.ClientCustomMaxDuration = true
 	}
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIStreamMaxItemBytes, minOptInSingleItemMaxBytes, maxOptInSingleItemMaxBytes); ok {
 		out.RunawayEnabled = true
 		out.MaxSingleItemBytes = v
-		out.HasClientCustomLimits = true
+		out.ClientCustomMaxItemBytes = true
 	}
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIStreamMaxItemSeconds, minOptInSingleItemMaxSeconds, maxOptInSingleItemMaxSeconds); ok {
 		out.RunawayEnabled = true
 		out.MaxSingleItemDuration = time.Duration(v) * time.Second
-		out.HasClientCustomLimits = true
+		out.ClientCustomMaxItemDuration = true
 	}
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIDisconnectDrainMaxSeconds, minOptInDrainSeconds, maxOptInDrainSeconds); ok {
 		out.PostDisconnectDrainActive = true
@@ -390,14 +406,6 @@ func resolveOpenAIStreamGuardPolicy(ctx context.Context, cfg *config.Config, c *
 	if v, ok := parseOptInInt64Header(headers, HeaderSub2APIDisconnectDrainMaxBytes, minOptInDrainBytes, maxOptInDrainBytes); ok {
 		out.PostDisconnectDrainActive = true
 		out.PostDisconnectDrainBytes = v
-	}
-	if out.PostDisconnectDrainActive {
-		if out.PostDisconnectDrainTime <= 0 {
-			out.PostDisconnectDrainTime = defaultOptInPostDisconnectDrainTime
-		}
-		if out.PostDisconnectDrainBytes <= 0 {
-			out.PostDisconnectDrainBytes = defaultOptInPostDisconnectDrainBytes
-		}
 	}
 	if parseOptInBoolHeader(headers, HeaderSub2APINoStickyFallback) {
 		out.SkipFallbackSticky = true
@@ -516,6 +524,34 @@ func accountIsMarkedFallback(account *Account, minCandidatePriority int, hasMinP
 	return false
 }
 
+// ShouldSkipStickyBinding reports whether sticky session binding should be skipped
+// for the given account under opt-in fallback suppression or account-level flags.
+func (s *OpenAIGatewayService) ShouldSkipStickyBinding(ctx context.Context, account *Account) bool {
+	if account == nil {
+		return false
+	}
+	return s.shouldSkipStickyBindingForAccount(ctx, account, account.ID)
+}
+
+func (s *OpenAIGatewayService) shouldClearSuppressedStickyAccount(ctx context.Context, account *Account) bool {
+	if account == nil {
+		return false
+	}
+	if accountDisablesStickyBinding(account) {
+		return true
+	}
+	if accountExtraBool(account, AccountExtraIsFallbackKey) {
+		var cfg *config.Config
+		if s != nil {
+			cfg = s.cfg
+		}
+		if resolveOpenAIStreamGuardPolicy(ctx, cfg, nil).SkipFallbackSticky {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *OpenAIGatewayService) shouldSkipStickyBindingForAccount(
 	ctx context.Context,
 	account *Account,
@@ -525,7 +561,9 @@ func (s *OpenAIGatewayService) shouldSkipStickyBindingForAccount(
 	if state != nil && state.isStickySkippedForAccount(accountID) {
 		return true
 	}
-	if account == nil && s != nil && accountID > 0 && (s.schedulerSnapshot != nil || s.accountRepo != nil) {
+	// Only resolve nil account lazily when an opt-in stream guard context is present,
+	// avoiding any extra snapshot/DB lookup on the sticky bind hot path for other tenants.
+	if account == nil && state != nil && s != nil && accountID > 0 && (s.schedulerSnapshot != nil || s.accountRepo != nil) {
 		if resolved, err := s.getSchedulableAccount(ctx, accountID); err == nil && resolved != nil {
 			account = resolved
 		}
@@ -611,7 +649,10 @@ func newOpenAIStreamRunawayGuard(policy openAIResolvedStreamGuardPolicy, started
 }
 
 func (g *openAIStreamRunawayGuard) ObserveLine(line string, now time.Time) *openAIStreamRunawayTrip {
-	if g == nil || g.tripped != nil {
+	if g == nil {
+		return nil
+	}
+	if g.tripped != nil {
 		return g.tripped
 	}
 	lineBytes := int64(len(line) + 1)
@@ -640,7 +681,10 @@ func (g *openAIStreamRunawayGuard) ObserveLine(line string, now time.Time) *open
 }
 
 func (g *openAIStreamRunawayGuard) ObserveSSEData(eventType string, dataBytes []byte, now time.Time) *openAIStreamRunawayTrip {
-	if g == nil || g.tripped != nil {
+	if g == nil {
+		return nil
+	}
+	if g.tripped != nil {
 		return g.tripped
 	}
 	switch eventType {
